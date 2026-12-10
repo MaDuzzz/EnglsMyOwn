@@ -253,6 +253,7 @@ export function normalizeDictationTokens(text: string): string[] {
 export type DictationWordFeedback = {
   text: string;
   matched: boolean;
+  keyWord?: boolean;
 };
 
 export type DictationResult = {
@@ -261,8 +262,48 @@ export type DictationResult = {
   matchedCount: number;
   expectedCount: number;
   spokenCount: number;
+  missedKeyWords: string[];
   words: DictationWordFeedback[];
 };
+
+const LIGHT_FUNCTION_WORDS = new Set([
+  "a", "an", "the",
+  "to", "of", "in", "on", "at", "for", "with", "by", "as", "from",
+  "is", "am", "are", "was", "were", "be", "been", "being",
+  "it", "this", "that", "these", "those",
+  "i", "you", "he", "she", "we", "they",
+  "me", "him", "her", "us", "them",
+  "my", "your", "his", "our", "their", "its",
+  "and", "or", "so", "oh", "uh", "um", "well", "yeah", "hey",
+]);
+
+function isKeyToken(token: string): boolean {
+  return !LIGHT_FUNCTION_WORDS.has(token);
+}
+
+function charEditDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const prev = Array.from({ length: n + 1 }, (_, j) => j);
+  const curr = new Array<number>(n + 1);
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= n; j++) prev[j] = curr[j];
+  }
+  return prev[n];
+}
+
+function isNearInflection(expected: string, spoken: string): boolean {
+  if (expected.length < 4 || spoken.length < 4) return false;
+  if (expected[0] !== spoken[0]) return false;
+  const maxLen = Math.max(expected.length, spoken.length);
+  const dist = charEditDistance(expected, spoken);
+  return 1 - dist / maxLen >= 0.8;
+}
 
 export function scoreDictation(
   expected: string,
@@ -280,40 +321,88 @@ export function scoreDictation(
   const spokenTokens = normalizeDictationTokens(spoken);
 
   if (!expectedTokens.length || !spokenTokens.length) {
+    const missed = rawDisplayWords
+      .filter((_, idx) => expectedMapped[idx].tokens.some(isKeyToken))
+      .map((w) => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, ""));
     return {
       score: 0,
       passed: false,
       matchedCount: 0,
       expectedCount: expectedTokens.length,
       spokenCount: spokenTokens.length,
-      words: rawDisplayWords.map((text) => ({ text, matched: false })),
+      missedKeyWords: missed,
+      words: rawDisplayWords.map((text, idx) => ({
+        text,
+        matched: false,
+        keyWord: expectedMapped[idx].tokens.some(isKeyToken),
+      })),
     };
   }
 
   const m = expectedTokens.length;
   const n = spokenTokens.length;
+  const weights = expectedTokens.map((t) => (isKeyToken(t) ? 4 : 1));
+  const totalExpectedWeight = weights.reduce((sum, w) => sum + w, 0);
+  const INSERT_COST = 2;
+
+  // Weighted Needleman-Wunsch / Levenshtein alignment
   const dp: number[][] = Array.from({ length: m + 1 }, () =>
     Array(n + 1).fill(0),
   );
+  // Unweighted Levenshtein for strict WER check
+  const rawDp: number[][] = Array.from({ length: m + 1 }, () =>
+    Array(n + 1).fill(0),
+  );
+
+  for (let i = m - 1; i >= 0; i--) {
+    dp[i][n] = dp[i + 1][n] + weights[i];
+    rawDp[i][n] = rawDp[i + 1][n] + 1;
+  }
+  for (let j = n - 1; j >= 0; j--) {
+    dp[m][j] = dp[m][j + 1] + INSERT_COST;
+    rawDp[m][j] = rawDp[m][j + 1] + 1;
+  }
+
   for (let i = m - 1; i >= 0; i--) {
     for (let j = n - 1; j >= 0; j--) {
-      if (expectedTokens[i] === spokenTokens[j]) {
-        dp[i][j] = 1 + dp[i + 1][j + 1];
-      } else {
-        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
+      const exact = expectedTokens[i] === spokenTokens[j];
+      const near =
+        !exact &&
+        isKeyToken(expectedTokens[i]) &&
+        isNearInflection(expectedTokens[i], spokenTokens[j]);
+      const subCost = exact ? 0 : near ? weights[i] * 0.35 : weights[i];
+      const rawSubCost = exact ? 0 : near ? 0.35 : 1;
+
+      dp[i][j] = Math.min(
+        dp[i + 1][j + 1] + subCost,
+        dp[i + 1][j] + weights[i],
+        dp[i][j + 1] + INSERT_COST,
+      );
+      rawDp[i][j] = Math.min(
+        rawDp[i + 1][j + 1] + rawSubCost,
+        rawDp[i + 1][j] + 1,
+        rawDp[i][j + 1] + 1,
+      );
     }
   }
 
+  // Backtrack weighted alignment to identify exact/near matched expected tokens
   const matchedExpectedIndices = new Set<number>();
   let i = 0;
   let j = 0;
   while (i < m && j < n) {
-    if (expectedTokens[i] === spokenTokens[j]) {
-      matchedExpectedIndices.add(i);
+    const exact = expectedTokens[i] === spokenTokens[j];
+    const near =
+      !exact &&
+      isKeyToken(expectedTokens[i]) &&
+      isNearInflection(expectedTokens[i], spokenTokens[j]);
+    const subCost = exact ? 0 : near ? weights[i] * 0.35 : weights[i];
+
+    if (Math.abs(dp[i][j] - (dp[i + 1][j + 1] + subCost)) < 1e-6) {
+      if (exact || near) matchedExpectedIndices.add(i);
       i++;
       j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+    } else if (Math.abs(dp[i][j] - (dp[i + 1][j] + weights[i])) < 1e-6) {
       i++;
     } else {
       j++;
@@ -321,30 +410,59 @@ export function scoreDictation(
   }
 
   const matchedCount = matchedExpectedIndices.size;
-  const score = Math.round(((2 * matchedCount) / (m + n)) * 100);
+  const weightedAccuracy = Math.max(
+    0,
+    Math.round((1 - dp[0][0] / totalExpectedWeight) * 100),
+  );
+  const strictWordAccuracy = Math.max(
+    0,
+    Math.round((1 - rawDp[0][0] / Math.max(m, n)) * 100),
+  );
 
   let cursor = 0;
+  let totalKeyWords = 0;
+  const missedKeyWords: string[] = [];
   const words: DictationWordFeedback[] = expectedMapped.map((item) => {
     const start = cursor;
     const end = cursor + item.tokens.length;
     cursor = end;
-    if (!item.tokens.length) return { text: item.raw, matched: true };
+    const keyWord = item.tokens.some(isKeyToken);
+    if (keyWord) totalKeyWords++;
+    if (!item.tokens.length) return { text: item.raw, matched: true, keyWord: false };
     let matchedInWord = 0;
     for (let k = start; k < end; k++) {
       if (matchedExpectedIndices.has(k)) matchedInWord++;
     }
+    const matched = matchedInWord === item.tokens.length;
+    if (keyWord && !matched) {
+      const cleanedLabel = item.raw.replace(/^[^A-Za-z0-9'’]+|[^A-Za-z0-9'’]+$/g, "");
+      if (cleanedLabel) missedKeyWords.push(cleanedLabel);
+    }
     return {
       text: item.raw,
-      matched: matchedInWord === item.tokens.length,
+      matched,
+      keyWord,
     };
   });
 
+  // Strict meaning gate: dropping any core content word in a normal sentence
+  // (or >1 in a long sentence with 10+ key words) prevents passing.
+  const maxAllowedMissedKeys = totalKeyWords >= 10 ? 1 : 0;
+  const keyGateFailed = missedKeyWords.length > maxAllowedMissedKeys;
+
+  let score = Math.min(weightedAccuracy, strictWordAccuracy);
+  if (keyGateFailed) {
+    const extraMissed = missedKeyWords.length - maxAllowedMissedKeys - 1;
+    score = Math.min(score, Math.max(0, 79 - extraMissed * 8));
+  }
+
   return {
     score,
-    passed: score > DICTATION_PASS_THRESHOLD,
+    passed: score > DICTATION_PASS_THRESHOLD && !keyGateFailed,
     matchedCount,
     expectedCount: m,
     spokenCount: n,
+    missedKeyWords,
     words,
   };
 }

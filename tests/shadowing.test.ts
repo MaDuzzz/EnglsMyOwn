@@ -100,24 +100,50 @@ describe("dictation scoring and script selection", () => {
     );
     expect(exact.score).toBe(100);
     expect(exact.passed).toBe(true);
+    expect(exact.missedKeyWords).toEqual([]);
     expect(exact.words.every((w) => w.matched)).toBe(true);
   });
 
-  it("passes above 80% and rejects at or below 80%", () => {
-    const almost = scoreDictation(
-      "Give me a quick second to catch my breath before we start.",
-      "Give me a second to catch my breath before we start",
-    );
-    expect(almost.score).toBeGreaterThan(DICTATION_PASS_THRESHOLD);
-    expect(almost.passed).toBe(true);
+  it("fails strictly when a main verb or key meaning word is dropped", () => {
+    const sentence =
+      "I saw that too. The rain is supposed to start before lunch.";
 
-    const low = scoreDictation(
-      "Give me a quick second to catch my breath before we start.",
-      "Give me a second before we start",
+    // Missing 'too', 'is', and main verb 'start' must fail hard
+    const missingThree = scoreDictation(
+      sentence,
+      "I saw that the rain supposed to before lunch",
     );
-    expect(low.score).toBeLessThanOrEqual(DICTATION_PASS_THRESHOLD);
-    expect(low.passed).toBe(false);
+    expect(missingThree.passed).toBe(false);
+    expect(missingThree.score).toBeLessThanOrEqual(75);
+    expect(missingThree.missedKeyWords).toEqual(["too", "start"]);
 
+    // Missing even ONLY the main verb 'start' must NOT pass
+    const missingVerb = scoreDictation(
+      sentence,
+      "I saw that too. The rain is supposed to before lunch.",
+    );
+    expect(missingVerb.passed).toBe(false);
+    expect(missingVerb.score).toBeLessThanOrEqual(DICTATION_PASS_THRESHOLD);
+    expect(missingVerb.missedKeyWords).toEqual(["start"]);
+
+    // Missing only a light unstressed function word ('is') still passes cleanly
+    const missingLight = scoreDictation(
+      sentence,
+      "I saw that too. The rain supposed to start before lunch.",
+    );
+    expect(missingLight.passed).toBe(true);
+    expect(missingLight.score).toBeGreaterThan(DICTATION_PASS_THRESHOLD);
+    expect(missingLight.missedKeyWords).toEqual([]);
+
+    // Minor dictation suffix slip ('supposed' -> 'suppose') stays fair
+    const minorInflection = scoreDictation(
+      sentence,
+      "I saw that too. The rain is suppose to start before lunch.",
+    );
+    expect(minorInflection.passed).toBe(true);
+    expect(minorInflection.score).toBeGreaterThan(DICTATION_PASS_THRESHOLD);
+
+    // Repeating sentence twice to game the score fails
     const repeatedCheat = scoreDictation(
       "Thank you so much.",
       "Thank you so much thank you so much",

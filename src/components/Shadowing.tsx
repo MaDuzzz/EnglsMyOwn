@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { collection, getDocs, query, where } from "firebase/firestore";
 import {
   ArrowLeft,
@@ -1292,7 +1293,7 @@ function ShadowingFlow({
     { num: 4, label: "Shadow" },
   ];
 
-  return (
+  const flowContent = (
     <div className="shadow-player">
       <header className="shadow-player-header">
         <button
@@ -1972,21 +1973,21 @@ function ShadowingFlow({
                 {spokenText && (
                   <button
                     type="button"
-                    className="chip-btn"
+                    className="shadow-clear-btn"
                     onClick={() => {
                       stopMic();
                       setSpokenText("");
                     }}
                   >
-                    <RotateCcw size={14} /> Clear
+                    <RotateCcw size={16} /> Clear
                   </button>
                 )}
               </div>
 
               <label className="shadow-dictation-label">
                 <span>
-                  Your dictated sentence (you can also tap here & use your
-                  keyboard’s 🎙 Dictation button)
+                  Your dictated sentence (tap here to use your keyboard’s 🎙
+                  Dictation button)
                 </span>
                 <textarea
                   rows={3}
@@ -2041,7 +2042,20 @@ function ShadowingFlow({
                       to the next line.
                     </>
                   ) : spokenText.trim() ? (
-                    `Keep going! Aim for over ${DICTATION_PASS_THRESHOLD}% match (red words were missed or different).`
+                    dictationResult.missedKeyWords.length > 0 ? (
+                      <>
+                        Missing key{" "}
+                        {dictationResult.missedKeyWords.length === 1
+                          ? "word"
+                          : "words"}
+                        :{" "}
+                        <b>{dictationResult.missedKeyWords.join(", ")}</b>. Say
+                        all main words clearly to pass (&gt;
+                        {DICTATION_PASS_THRESHOLD}%).
+                      </>
+                    ) : (
+                      `Keep going! Aim for over ${DICTATION_PASS_THRESHOLD}% match (red words were missed or different).`
+                    )
                   ) : (
                     `Speak this sentence clearly to score over ${DICTATION_PASS_THRESHOLD}%.`
                   )}
@@ -2314,4 +2328,8 @@ function ShadowingFlow({
       )}
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(flowContent, document.body)
+    : flowContent;
 }
