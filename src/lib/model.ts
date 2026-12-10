@@ -1,9 +1,10 @@
 import type { RichVocabulary } from "./vocabulary";
 import type { PetSpecies } from "./pets";
-export type Mode = "review" | "learn";
+export type Mode = "review" | "learn" | "library-review";
 export type Word = RichVocabulary & {
   sourceRef?: string;
   cefrSource?: string;
+  bundledAudioId?: string;
   id: string;
   headword: string;
   partOfSpeech: string;
@@ -50,6 +51,45 @@ export type BatchRecord = {
   completedAt: string;
 };
 export type Requirement = { id: string; sourceId: string; wordIds: string[] };
+export type SavedVocabNote = {
+  id: string;
+  text: string;
+  meaningVi: string;
+  lessonId: string;
+  lessonTitle: string;
+  lineId: number;
+  exampleEn: string;
+  exampleVi: string;
+  savedDay: string;
+  catalogWordId?: string;
+  ipaUS?: string;
+  ipaUK?: string;
+  partOfSpeech?: string;
+  createdAt: number;
+};
+export type LibraryRequirement = {
+  id: string;
+  day: string;
+  noteIds: string[];
+};
+export type LibraryReviewRecord = {
+  id: string;
+  day: string;
+  noteIds: string[];
+  seconds: number;
+  completedAt: string;
+};
+export type ShadowingRecord = {
+  id: string;
+  lessonId: string;
+  lessonTitle: string;
+  day: string;
+  repeats: number;
+  seconds: number;
+  completedAt: string;
+  avgDictationScore?: number;
+  savedNoteCount?: number;
+};
 export type VideoProgress = {
   step: number;
   listens: number;
@@ -74,6 +114,9 @@ export type Learning = {
   };
   activeSession?: SessionDraft | null;
   blockedSessionId?: string;
+  library?: SavedVocabNote[];
+  libraryReviews?: LibraryReviewRecord[];
+  shadowingRecords?: ShadowingRecord[];
 };
 export const emptyLearning = (): Learning => ({
   records: [],
@@ -87,6 +130,9 @@ export const emptyLearning = (): Learning => ({
     pattern: "solid",
   },
   activeSession: null,
+  library: [],
+  libraryReviews: [],
+  shadowingRecords: [],
 });
 export const emptyVideo = (): VideoProgress => ({
   step: 0,
@@ -143,28 +189,260 @@ export function pendingReview(s: Learning, day = dayKey()) {
   const done = new Set(s.records.map((r) => r.id));
   return planFor(s, day).filter((r) => !done.has(r.id));
 }
-export function dailyStats(s: Learning, day = dayKey()) {
-  const plan = planFor(s, day),
-    done = new Set(s.records.map((r) => r.id));
-  const reviewed = plan.filter((r) => done.has(r.id)).length;
-  const learned = s.records.filter(
-    (r) => r.day === day && r.mode === "learn",
-  ).length;
+export function libraryNotesOf(s: Learning): SavedVocabNote[] {
+  return Array.isArray(s.library) ? s.library : [];
+}
+export function libraryReviewsOf(s: Learning): LibraryReviewRecord[] {
+  return Array.isArray(s.libraryReviews) ? s.libraryReviews : [];
+}
+export function shadowingRecordsOf(s: Learning): ShadowingRecord[] {
+  return Array.isArray(s.shadowingRecords) ? s.shadowingRecords : [];
+}
+export function reviewedNoteIds(s: Learning): Set<string> {
+  return new Set(libraryReviewsOf(s).flatMap((r) => r.noteIds));
+}
+export function pendingLibraryNotes(
+  s: Learning,
+  day = dayKey(),
+): SavedVocabNote[] {
+  const reviewed = reviewedNoteIds(s);
+  return libraryNotesOf(s)
+    .filter((note) => note.savedDay < day && !reviewed.has(note.id))
+    .sort(
+      (a, b) =>
+        a.savedDay.localeCompare(b.savedDay) ||
+        a.createdAt - b.createdAt ||
+        a.id.localeCompare(b.id),
+    );
+}
+export function pendingLibraryBatches(
+  s: Learning,
+  day = dayKey(),
+  chunkSize = 10,
+): LibraryRequirement[] {
+  const notes = pendingLibraryNotes(s, day);
+  if (!notes.length) return [];
+  const batches: LibraryRequirement[] = [];
+  for (let i = 0; i < notes.length; i += chunkSize) {
+    const slice = notes.slice(i, i + chunkSize);
+    batches.push({
+      id: `libreview:${day}:${batches.length}:${slice[0].id}`,
+      day,
+      noteIds: slice.map((note) => note.id),
+    });
+  }
+  return batches;
+}
+export function addLibraryNote(s: Learning, note: SavedVocabNote): Learning {
+  const existing = libraryNotesOf(s);
+  const key = `${note.lessonId}:${note.lineId}:${normalize(note.text)}`;
+  const index = existing.findIndex(
+    (item) => `${item.lessonId}:${item.lineId}:${normalize(item.text)}` === key,
+  );
+  if (index >= 0) {
+    const updated = [...existing];
+    updated[index] = {
+      ...existing[index],
+      meaningVi: note.meaningVi,
+      text: note.text,
+      catalogWordId: note.catalogWordId ?? existing[index].catalogWordId,
+      ipaUS: note.ipaUS ?? existing[index].ipaUS,
+      ipaUK: note.ipaUK ?? existing[index].ipaUK,
+      partOfSpeech: note.partOfSpeech ?? existing[index].partOfSpeech,
+    };
+    return { ...s, library: updated };
+  }
+  return { ...s, library: [...existing, note] };
+}
+export function updateLibraryNote(
+  s: Learning,
+  id: string,
+  patch: { text?: string; meaningVi?: string },
+): Learning {
   return {
-    total: plan.length * 10,
-    reviewed: reviewed * 10,
-    tickets: reviewed + Math.min(learned, 1),
-    required: plan.length + 1,
-    meal: reviewed === plan.length && learned > 0,
-    learned: learned * 10,
+    ...s,
+    library: libraryNotesOf(s).map((note) =>
+      note.id === id
+        ? {
+            ...note,
+            ...(patch.text !== undefined ? { text: patch.text.trim() } : {}),
+            ...(patch.meaningVi !== undefined
+              ? { meaningVi: patch.meaningVi.trim() }
+              : {}),
+          }
+        : note,
+    ),
+  };
+}
+export function removeLibraryNote(s: Learning, id: string): Learning {
+  return {
+    ...s,
+    library: libraryNotesOf(s).filter((note) => note.id !== id),
+  };
+}
+export function findCatalogMatch(
+  text: string,
+  catalog: Word[],
+): Word | undefined {
+  const target = normalize(text);
+  if (!target) return undefined;
+  return catalog.find(
+    (word) =>
+      normalize(word.headword) === target ||
+      word.acceptedSpellings.some((spelling) => normalize(spelling) === target),
+  );
+}
+const FALLBACK_DISTRACTORS_VI = [
+  "xác nhận lịch hẹn",
+  "đưa ra quyết định",
+  "thay đổi kế hoạch",
+  "giải quyết vấn đề",
+  "đạt được thỏa thuận",
+  "bắt kịp tiến độ",
+];
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+export function noteToWord(
+  note: SavedVocabNote,
+  catalog: Word[],
+  allNotes: SavedVocabNote[] = [],
+): Word {
+  const matched =
+    (note.catalogWordId
+      ? catalog.find((word) => word.id === note.catalogWordId)
+      : undefined) || findCatalogMatch(note.text, catalog);
+  const cleanText = note.text.trim();
+  const exampleEn = (note.exampleEn || matched?.exampleEn || cleanText).trim();
+  const exampleVi = (note.exampleVi || matched?.exampleVi || note.meaningVi).trim();
+
+  // Build gap template by replacing the saved phrase inside the shadowing sentence.
+  const escaped = escapeRegex(cleanText);
+  const wordBoundary = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, "i");
+  const plainMatch = new RegExp(escaped, "i");
+  const found = exampleEn.match(wordBoundary) || exampleEn.match(plainMatch);
+  const gapTemplate = found
+    ? exampleEn.replace(found[0], "{{blank}}")
+    : `${exampleEn} ({{blank}})`;
+  const gapAnswers = [
+    ...new Set([found?.[0], cleanText].filter((v): v is string => Boolean(v))),
+  ];
+
+  // Collect 3 unique Vietnamese distractors distinct from note.meaningVi.
+  const targetMeaning = normalize(note.meaningVi);
+  const distractorPool: string[] = [];
+  const pushMeaning = (candidate?: string) => {
+    const trimmed = candidate?.trim();
+    if (!trimmed) return;
+    const norm = normalize(trimmed);
+    if (norm === targetMeaning) return;
+    if (distractorPool.some((item) => normalize(item) === norm)) return;
+    distractorPool.push(trimmed);
+  };
+  if (matched) matched.meaningDistractorsVi.forEach(pushMeaning);
+  for (const other of allNotes) {
+    if (other.id !== note.id) pushMeaning(other.meaningVi);
+  }
+  const seed = [...note.id].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 7) >>> 0;
+  if (catalog.length) {
+    for (let i = 0; i < catalog.length && distractorPool.length < 6; i++) {
+      pushMeaning(catalog[(seed + i * 7) % catalog.length]?.meaningVi);
+    }
+  }
+  FALLBACK_DISTRACTORS_VI.forEach(pushMeaning);
+
+  const spellings = [
+    ...new Set([cleanText, ...(matched?.acceptedSpellings || [])]),
+  ];
+  return {
+    id: note.id,
+    bundledAudioId: matched?.id,
+    headword: cleanText,
+    partOfSpeech: note.partOfSpeech || matched?.partOfSpeech || "phrase",
+    cefrLevel: matched?.cefrLevel || "B1",
+    topic: note.lessonTitle || matched?.topic || "Shadowing",
+    meaningEn: matched?.meaningEn || exampleEn,
+    meaningVi: note.meaningVi.trim(),
+    ipaUS: note.ipaUS || matched?.ipaUS || "",
+    ipaUK: note.ipaUK || matched?.ipaUK || "",
+    audioUS: matched?.audioUS,
+    audioUK: matched?.audioUK,
+    pronunciation: matched?.pronunciation,
+    audioMode: "on-demand",
+    commonPattern: matched?.commonPattern || cleanText,
+    exampleEn,
+    exampleVi,
+    gapTemplate,
+    acceptedSpellings: spellings,
+    gapAnswers,
+    recallPromptVi: note.meaningVi.trim(),
+    recallAnswers: spellings,
+    meaningDistractorsVi: distractorPool.slice(0, 3),
+    status: "published",
+  };
+}
+export function legacyDailyMeal(s: Learning, day: string): boolean {
+  if (!s.plans[day]) return false;
+  const done = new Set(s.records.map((r) => r.id));
+  const reviewed = s.plans[day].every((r) => done.has(r.id));
+  const learned = s.records.some((r) => r.day === day && r.mode === "learn");
+  return reviewed && learned;
+}
+export function dailyStats(s: Learning, day = dayKey(), currentDay = dayKey()) {
+  const pendingNotes = pendingLibraryNotes(s, day);
+  const pendingBatches = pendingLibraryBatches(s, day);
+  const doneLibReviews = libraryReviewsOf(s).filter((r) => r.day === day);
+  const reviewedWords = doneLibReviews.reduce(
+    (sum, r) => sum + r.noteIds.length,
+    0,
+  );
+  const totalReviewWords = reviewedWords + pendingNotes.length;
+  const totalReviewBatches = doneLibReviews.length + pendingBatches.length;
+  const shadowingDone = shadowingRecordsOf(s).filter((r) => r.day === day).length;
+  const required = totalReviewBatches + 1;
+  const tickets = doneLibReviews.length + Math.min(shadowingDone, 1);
+  const newMeal = pendingBatches.length === 0 && shadowingDone > 0;
+  const legacyMeal = day < currentDay && legacyDailyMeal(s, day);
+  return {
+    total: totalReviewWords,
+    reviewed: reviewedWords,
+    pendingBatches: pendingBatches.length,
+    shadowingDone,
+    tickets: legacyMeal && !newMeal ? required : tickets,
+    required,
+    meal: newMeal || legacyMeal,
+    learned: shadowingDone,
+  };
+}
+export function commitLibraryReview(
+  s: Learning,
+  record: LibraryReviewRecord,
+): Learning {
+  const existing = libraryReviewsOf(s);
+  if (existing.some((r) => r.id === record.id)) return s;
+  if (!record.noteIds.length)
+    throw Error("A library review must contain at least one saved word.");
+  return {
+    ...s,
+    libraryReviews: [...existing, record],
+    activeSession: s.activeSession?.id === record.id ? null : s.activeSession,
+  };
+}
+export function commitShadowingRecord(
+  s: Learning,
+  record: ShadowingRecord,
+): Learning {
+  const existing = shadowingRecordsOf(s);
+  if (existing.some((r) => r.id === record.id)) return s;
+  return {
+    ...s,
+    shadowingRecords: [...existing, record],
   };
 }
 export function commitBatch(s: Learning, record: BatchRecord): Learning {
   if (s.records.some((r) => r.id === record.id)) return s;
   if (record.wordIds.length !== 10 || new Set(record.wordIds).size !== 10)
     throw Error("A batch must contain ten unique words.");
-  if (record.mode === "learn" && pendingReview(s, record.day).length)
-    throw Error("Finish all required review first.");
   if (
     record.mode === "learn" &&
     record.wordIds.some((id) => learnedIds(s).has(id))
@@ -178,16 +456,28 @@ export function commitBatch(s: Learning, record: BatchRecord): Learning {
     activeSession: s.activeSession?.id === record.id ? null : s.activeSession,
   };
 }
-// Completed batches are append-only. A delayed Firestore snapshot must not
-// replace a batch that this device has already confirmed as saved.
+// Completed batches, library reviews, and shadowing records are append-only.
+// A delayed Firestore snapshot must not erase work this device already saved.
 export function preserveCompletedBatches(
   current: Learning,
   incoming: Learning,
 ): Learning {
   const incomingIds = new Set(incoming.records.map((record) => record.id));
-  return current.records.some((record) => !incomingIds.has(record.id))
-    ? current
-    : incoming;
+  const incomingLibIds = new Set(
+    libraryReviewsOf(incoming).map((record) => record.id),
+  );
+  const incomingShadowIds = new Set(
+    shadowingRecordsOf(incoming).map((record) => record.id),
+  );
+  if (
+    current.records.some((record) => !incomingIds.has(record.id)) ||
+    libraryReviewsOf(current).some((record) => !incomingLibIds.has(record.id)) ||
+    shadowingRecordsOf(current).some(
+      (record) => !incomingShadowIds.has(record.id),
+    )
+  )
+    return current;
+  return incoming;
 }
 export const normalize = (s: string) =>
   s
@@ -250,18 +540,26 @@ export type SessionDraft = {
 export function completedRecordFromDraft(
   draft: SessionDraft,
 ): BatchRecord | null {
+  const validSize =
+    draft.mode === "library-review"
+      ? Array.isArray(draft.wordIds) &&
+        draft.wordIds.length >= 1 &&
+        draft.wordIds.length <= 50
+      : Array.isArray(draft.wordIds) && draft.wordIds.length === 10;
+  const expectedTasks = Array.isArray(draft.wordIds)
+    ? draft.wordIds.length * 4
+    : 0;
   if (
     draft.version !== 1 ||
     !draft.id ||
-    !["review", "learn"].includes(draft.mode) ||
+    !["review", "learn", "library-review"].includes(draft.mode) ||
     !/^\d{4}-\d{2}-\d{2}$/.test(draft.day) ||
-    !Array.isArray(draft.wordIds) ||
-    draft.wordIds.length !== 10 ||
-    new Set(draft.wordIds).size !== 10 ||
+    !validSize ||
+    new Set(draft.wordIds).size !== draft.wordIds.length ||
     !draft.wordIds.every((id) => typeof id === "string" && Boolean(id)) ||
     !Array.isArray(draft.completed) ||
-    draft.completed.length !== 40 ||
-    new Set(draft.completed).size !== 40 ||
+    draft.completed.length !== expectedTasks ||
+    new Set(draft.completed).size !== expectedTasks ||
     !draft.completed.every((id) => typeof id === "string") ||
     !Number.isFinite(draft.seconds) ||
     draft.seconds < 0 ||
@@ -376,20 +674,26 @@ export function restoreSession(
   draft: SessionDraft,
   catalog: Word[],
 ): Session | null {
+  const validSize =
+    draft?.mode === "library-review"
+      ? Array.isArray(draft.wordIds) &&
+        draft.wordIds.length >= 1 &&
+        draft.wordIds.length <= 50
+      : Array.isArray(draft?.wordIds) && draft.wordIds.length === 10;
+  const maxTasks = Array.isArray(draft?.wordIds) ? draft.wordIds.length * 4 : 40;
   if (
     draft?.version !== 1 ||
     typeof draft.id !== "string" ||
     !draft.id ||
     (draft.attemptId !== undefined &&
       (typeof draft.attemptId !== "string" || !draft.attemptId)) ||
-    !["learn", "review"].includes(draft.mode) ||
+    !["learn", "review", "library-review"].includes(draft.mode) ||
     !/^\d{4}-\d{2}-\d{2}$/.test(draft.day) ||
-    !Array.isArray(draft.wordIds) ||
-    draft.wordIds.length !== 10 ||
+    !validSize ||
     !draft.wordIds.every((id) => typeof id === "string") ||
-    new Set(draft.wordIds).size !== 10 ||
+    new Set(draft.wordIds).size !== draft.wordIds.length ||
     !Array.isArray(draft.queue) ||
-    draft.queue.length > 40 ||
+    draft.queue.length > maxTasks ||
     !draft.queue.every(
       (task) =>
         task &&
@@ -404,10 +708,10 @@ export function restoreSession(
             task.attempt <= 1000)),
     ) ||
     !Array.isArray(draft.completed) ||
-    draft.completed.length > 40 ||
+    draft.completed.length > maxTasks ||
     !draft.completed.every((id) => typeof id === "string") ||
     !Array.isArray(draft.introduced) ||
-    draft.introduced.length > 10 ||
+    draft.introduced.length > draft.wordIds.length ||
     !draft.introduced.every((id) => typeof id === "string") ||
     !Number.isInteger(draft.round) ||
     draft.round < 1 ||
@@ -479,7 +783,10 @@ export function checkpointSession(
   learning: Learning,
   draft: SessionDraft,
 ): Learning {
-  if (learning.records.some((record) => record.id === draft.id))
+  if (
+    learning.records.some((record) => record.id === draft.id) ||
+    libraryReviewsOf(learning).some((record) => record.id === draft.id)
+  )
     return learning;
   if (learning.blockedSessionId === (draft.attemptId || draft.id))
     return learning;
@@ -505,7 +812,12 @@ export function createSession(
   id: string,
   day = dayKey(),
 ): Session {
-  if (words.length !== 10) throw Error("This batch needs ten words.");
+  if (mode === "library-review") {
+    if (!words.length || words.length > 50)
+      throw Error("A library review needs between 1 and 50 saved words.");
+  } else if (words.length !== 10) {
+    throw Error("This batch needs ten words.");
+  }
   const all = tasksFor(words);
   return {
     id,
@@ -570,7 +882,8 @@ export function advance(s: Session, correct: boolean): Session {
       attempt: (task.attempt || 0) + 1,
     });
   }
-  if (!queue.length && completed.length < 40) {
+  const totalTasks = s.words.length * 4;
+  if (!queue.length && completed.length < totalTasks) {
     const unfinished = tasksFor(s.words).filter(
       (candidate) => !completed.includes(candidate.id),
     );
@@ -588,19 +901,35 @@ export function learnedIds(s: Learning) {
 // Pilot tuning: effort adds growth, with a calendar-age ceiling so a pet
 // cannot mature in one marathon session. Not an assessment of proficiency.
 export function petGrowth(s: Learning, today = dayKey()) {
-  const first = s.records.map((r) => r.day).sort()[0];
+  const allDays = [
+    ...s.records.map((r) => r.day),
+    ...shadowingRecordsOf(s).map((r) => r.day),
+    ...libraryReviewsOf(s).map((r) => r.day),
+  ].sort();
+  const first = allDays[0];
   const age = first
     ? Math.max(
         1,
         Math.floor((Date.parse(today) - Date.parse(first)) / 86400000) + 1,
       )
     : 0;
-  const effort = s.records.reduce(
+  const legacyEffort = s.records.reduce(
     (sum, r) =>
       sum + (r.mode === "learn" ? 10 : 7) + Math.max(0, r.seconds) / 600,
     0,
   );
-  const points = Math.min(effort, age * 25);
+  const shadowingEffort = shadowingRecordsOf(s).reduce(
+    (sum, r) => sum + 15 + Math.max(0, r.seconds) / 600,
+    0,
+  );
+  const libraryEffort = libraryReviewsOf(s).reduce(
+    (sum, r) => sum + 8 + Math.max(0, r.seconds) / 600,
+    0,
+  );
+  const points = Math.min(
+    legacyEffort + shadowingEffort + libraryEffort,
+    age * 25,
+  );
   const milestone = Math.floor(points / 500) + 1;
   return {
     points: Math.floor(points),
@@ -609,10 +938,20 @@ export function petGrowth(s: Learning, today = dayKey()) {
     ageDays: age,
   };
 }
+export function completedGoalDays(s: Learning, today = dayKey()): string[] {
+  const candidates = new Set<string>([
+    ...Object.keys(s.plans),
+    ...shadowingRecordsOf(s).map((r) => r.day),
+    ...s.records.filter((r) => r.mode === "learn").map((r) => r.day),
+  ]);
+  return [...candidates]
+    .filter((d) => d <= today && dailyStats(s, d, today).meal)
+    .sort();
+}
 export function streak(s: Learning, day = dayKey()) {
   let count = 0;
-  let d = dailyStats(s, day).meal ? day : previousDay(day);
-  while (dailyStats(s, d).meal && count < 10000) {
+  let d = dailyStats(s, day, day).meal ? day : previousDay(day);
+  while (dailyStats(s, d, day).meal && count < 10000) {
     count++;
     d = previousDay(d);
   }

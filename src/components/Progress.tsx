@@ -1,13 +1,22 @@
 import { useState } from "react";
 import {
-  BookOpen,
+  Bookmark,
   Clock,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  Headphones,
   TrendingUp,
 } from "lucide-react";
-import { type Learning, dayKey, dailyStats, learnedIds } from "../lib/model";
+import {
+  type Learning,
+  completedGoalDays,
+  dayKey,
+  learnedIds,
+  libraryNotesOf,
+  libraryReviewsOf,
+  shadowingRecordsOf,
+} from "../lib/model";
 import { SectionTitle } from "./ui";
 export default function Progress({ data }: { data: Learning }) {
   const now = dayKey();
@@ -24,27 +33,46 @@ export default function Progress({ data }: { data: Learning }) {
       .toISOString()
       .slice(0, 10),
   );
-  const series = dates.map((d) => ({
-    d,
-    minutes: Math.round(
+  const shadowing = shadowingRecordsOf(data);
+  const libReviews = libraryReviewsOf(data);
+  const notes = libraryNotesOf(data);
+  const totalSeconds =
+    shadowing.reduce((a, r) => a + r.seconds, 0) +
+    libReviews.reduce((a, r) => a + r.seconds, 0) +
+    data.records.reduce((a, r) => a + r.seconds, 0);
+  const series = dates.map((d) => {
+    const daySeconds =
+      shadowing
+        .filter((r) => r.day === d)
+        .reduce((a, r) => a + r.seconds, 0) +
+      libReviews
+        .filter((r) => r.day === d)
+        .reduce((a, r) => a + r.seconds, 0) +
       data.records
         .filter((r) => r.day === d)
-        .reduce((a, r) => a + r.seconds, 0) / 60,
-    ),
-    words:
-      data.records.filter((r) => r.day === d && r.mode === "learn").length * 10,
-  }));
+        .reduce((a, r) => a + r.seconds, 0);
+    const lessonsDone = shadowing.filter((r) => r.day === d).length;
+    const savedWords = notes.filter((n) => n.savedDay === d).length;
+    return {
+      d,
+      minutes: Math.round(daySeconds / 60),
+      lessons: lessonsDone,
+      savedWords,
+    };
+  });
   const maxTime = Math.max(30, ...series.map((s) => s.minutes)),
-    maxWords = Math.max(10, ...series.map((s) => s.words));
+    maxLessons = Math.max(3, ...series.map((s) => s.lessons));
   const x = (i: number) => 40 + i * (530 / (range - 1));
   const path = series
     .map(
-      (s, i) => `${i ? "L" : "M"}${x(i)},${185 - (s.words / maxWords) * 145}`,
+      (s, i) =>
+        `${i ? "L" : "M"}${x(i)},${185 - (s.lessons / maxLessons) * 145}`,
     )
     .join(" ");
   function move(n: number) {
     setMonth(new Date(Date.UTC(year, m - 1 + n, 1)).toISOString().slice(0, 7));
   }
+  const goalsCount = completedGoalDays(data, now).length;
   return (
     <>
       <div className="page-intro">
@@ -54,33 +82,38 @@ export default function Progress({ data }: { data: Learning }) {
           <br />
           <em>you’ve come.</em>
         </h1>
-        <p>Small steps deserve to be seen.</p>
+        <p>Small speaking steps every day deserve to be seen.</p>
       </div>
       <div className="stats-grid">
         <div className="card stat">
-          <BookOpen />
-          <span>Words learned</span>
-          <strong>{learnedIds(data).size}</strong>
-          <small>One word at a time</small>
+          <Headphones />
+          <span>Shadowing lessons</span>
+          <strong>{shadowing.length}</strong>
+          <small>4-step speaking sessions</small>
+        </div>
+        <div className="card stat">
+          <Bookmark />
+          <span>Library words</span>
+          <strong>{notes.length}</strong>
+          <small>
+            {learnedIds(data).size > 0
+              ? `Saved · ${learnedIds(data).size} vocab`
+              : "Saved from Shadowing"}
+          </small>
         </div>
         <div className="card stat">
           <Clock />
           <span>Study time</span>
           <strong>
-            {Math.round(data.records.reduce((a, r) => a + r.seconds, 0) / 60)}
+            {Math.round(totalSeconds / 60)}
             <small> min</small>
           </strong>
-          <small>Active time in completed batches</small>
+          <small>Active speaking & review time</small>
         </div>
         <div className="card stat">
           <CalendarDays />
           <span>Goals completed</span>
-          <strong>
-            {
-              Object.keys(data.plans).filter((d) => dailyStats(data, d).meal)
-                .length
-            }
-          </strong>
+          <strong>{goalsCount}</strong>
           <small>A little every day</small>
         </div>
       </div>
@@ -106,20 +139,20 @@ export default function Progress({ data }: { data: Learning }) {
             </span>
             <span>
               <i />
-              New words
+              Shadowing lessons
             </span>
           </div>
           <svg
             role="img"
-            aria-label="Study time as bars and new words as a line. Exact daily values in table below."
+            aria-label="Study time as bars and Shadowing lessons as a line. Exact daily values in table below."
             viewBox="0 0 610 235"
             className="chart"
           >
             <text x="0" y="15">
               min
             </text>
-            <text x="575" y="15">
-              words
+            <text x="565" y="15">
+              lessons
             </text>
             {[0, 1, 2, 3].map((n) => (
               <g key={n}>
@@ -135,7 +168,7 @@ export default function Progress({ data }: { data: Learning }) {
                   {Math.round(maxTime * (1 - n / 3))}
                 </text>
                 <text x="585" y={44 + (n * 145) / 3}>
-                  {Math.round(maxWords * (1 - n / 3))}
+                  {Math.round(maxLessons * (1 - n / 3))}
                 </text>
               </g>
             ))}
@@ -165,7 +198,7 @@ export default function Progress({ data }: { data: Learning }) {
                 <circle
                   key={s.d}
                   cx={x(i)}
-                  cy={185 - (s.words / maxWords) * 145}
+                  cy={185 - (s.lessons / maxLessons) * 145}
                   r="4"
                   fill="var(--surface)"
                   stroke="var(--accent)"
@@ -180,7 +213,8 @@ export default function Progress({ data }: { data: Learning }) {
                 <tr>
                   <th>Day</th>
                   <th>Minutes</th>
-                  <th>New words</th>
+                  <th>Shadowing</th>
+                  <th>Saved words</th>
                 </tr>
               </thead>
               <tbody>
@@ -188,7 +222,8 @@ export default function Progress({ data }: { data: Learning }) {
                   <tr key={s.d}>
                     <td>{s.d}</td>
                     <td>{s.minutes}</td>
-                    <td>{s.words}</td>
+                    <td>{s.lessons}</td>
+                    <td>{s.savedWords}</td>
                   </tr>
                 ))}
               </tbody>
@@ -232,11 +267,14 @@ export default function Progress({ data }: { data: Learning }) {
             ))}
             {Array.from({ length: days }, (_, i) => {
               const d = `${month}-${String(i + 1).padStart(2, "0")}`,
-                count = data.records.filter((r) => r.day === d).length;
+                count =
+                  shadowing.filter((r) => r.day === d).length +
+                  libReviews.filter((r) => r.day === d).length +
+                  data.records.filter((r) => r.day === d).length;
               return (
                 <div
                   key={d}
-                  title={`${d}: ${count} batches completed`}
+                  title={`${d}: ${count} sessions completed`}
                   className={`calendar-day intensity-${Math.min(3, count)} ${d === now ? "today" : ""} ${d > now ? "future" : ""}`}
                 >
                   <span>{i + 1}</span>

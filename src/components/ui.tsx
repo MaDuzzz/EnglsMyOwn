@@ -103,7 +103,8 @@ export function Modal({
     </dialog>
   );
 }
-export function Road({ count }: { count: number }) {
+export function Road({ count, total = 40 }: { count: number; total?: number }) {
+  const safeTotal = Math.max(1, total);
   const path = useRef<SVGPathElement>(null);
   const progressPath = useRef<SVGPathElement>(null);
   const person = useRef<SVGGElement>(null);
@@ -114,13 +115,13 @@ export function Road({ count }: { count: number }) {
     const walker = person.current;
     const line = progressPath.current;
     if (!curve || !walker || !line) return;
-    const destination = Math.min(40, Math.max(0, count));
+    const destination = Math.min(safeTotal, Math.max(0, count));
     const place = (value: number) => {
       const point = curve.getPointAtLength(
-        (curve.getTotalLength() * value) / 40,
+        (curve.getTotalLength() * value) / safeTotal,
       );
       walker.setAttribute("transform", `translate(${point.x} ${point.y})`);
-      line.setAttribute("stroke-dasharray", `${value} 40`);
+      line.setAttribute("stroke-dasharray", `${value} ${safeTotal}`);
       position.current = value;
     };
     if (
@@ -147,7 +148,7 @@ export function Road({ count }: { count: number }) {
       cancelAnimationFrame(frame);
       walker.classList.remove("is-walking");
     };
-  }, [count]);
+  }, [count, safeTotal]);
   return (
     <div className="road">
       <svg viewBox="0 -12 380 134" aria-hidden="true">
@@ -161,13 +162,13 @@ export function Road({ count }: { count: number }) {
         />
         <path
           ref={progressPath}
-          pathLength="40"
+          pathLength={safeTotal}
           d="M15 90 C65 105 80 36 135 54 S220 114 265 81 S320 68 345 76"
           stroke="var(--accent)"
           strokeWidth="9"
           fill="none"
           strokeLinecap="round"
-          strokeDasharray="0 40"
+          strokeDasharray={`0 ${safeTotal}`}
         />
         <g ref={person} className="walker" transform="translate(15 90)">
           <g className="walker-doodle">
@@ -188,7 +189,7 @@ export function Road({ count }: { count: number }) {
         <span>SHOP</span>
       </div>
       <small>
-        <b>{count}</b> / 40 completed
+        <b>{count}</b> / {safeTotal} completed
       </small>
     </div>
   );

@@ -71,9 +71,10 @@ export function stopPronunciation() {
 }
 
 export function hasBundledAudio(word: Word, accent: Accent): boolean {
+  const audioId = word.bundledAudioId || word.id;
   return (
     accent === "us" &&
-    (bundledAudio as Record<string, string>)[word.id] === word.headword
+    (bundledAudio as Record<string, string>)[audioId] === word.headword
   );
 }
 
@@ -91,8 +92,9 @@ export function audioCandidates(word: Word, accent: Accent): Candidate[] {
   const result: Candidate[] = [];
   if (bundled) {
     const base = import.meta.env.BASE_URL || "/";
+    const audioId = word.bundledAudioId || word.id;
     result.push({
-      url: `${base}audio/words/${encodeURIComponent(word.id)}.m4a?v=${bundledAudioVersion}`,
+      url: `${base}audio/words/${encodeURIComponent(audioId)}.m4a?v=${bundledAudioVersion}`,
       source: "bundled",
     });
   }

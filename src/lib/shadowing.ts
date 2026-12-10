@@ -161,3 +161,237 @@ export function shadowingPosition(
   return { phase: "practice" as const, round, line: cue.line,
     stage: "Next line", remaining: 0 };
 }
+
+export const DICTATION_PASS_THRESHOLD = 80;
+
+const CONTRACTIONS: Record<string, string> = {
+  "i'm": "i am",
+  "i've": "i have",
+  "i'll": "i will",
+  "i'd": "i would",
+  "you're": "you are",
+  "you've": "you have",
+  "you'll": "you will",
+  "you'd": "you would",
+  "he's": "he is",
+  "he'll": "he will",
+  "he'd": "he would",
+  "she's": "she is",
+  "she'll": "she will",
+  "she'd": "she would",
+  "it's": "it is",
+  "it'll": "it will",
+  "we're": "we are",
+  "we've": "we have",
+  "we'll": "we will",
+  "we'd": "we would",
+  "they're": "they are",
+  "they've": "they have",
+  "they'll": "they will",
+  "they'd": "they would",
+  "that's": "that is",
+  "there's": "there is",
+  "here's": "here is",
+  "what's": "what is",
+  "who's": "who is",
+  "where's": "where is",
+  "let's": "let us",
+  "can't": "cannot",
+  "cannot": "cannot",
+  "won't": "will not",
+  "don't": "do not",
+  "doesn't": "does not",
+  "didn't": "did not",
+  "isn't": "is not",
+  "aren't": "are not",
+  "wasn't": "was not",
+  "weren't": "were not",
+  "haven't": "have not",
+  "hasn't": "has not",
+  "hadn't": "had not",
+  "wouldn't": "would not",
+  "couldn't": "could not",
+  "shouldn't": "should not",
+  "mustn't": "must not",
+  "gonna": "going to",
+  "wanna": "want to",
+  "gotta": "got to",
+};
+
+const NUMBER_WORDS: Record<string, string> = {
+  "0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
+  "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
+  "10": "ten", "11": "eleven", "12": "twelve", "13": "thirteen",
+  "14": "fourteen", "15": "fifteen", "16": "sixteen", "17": "seventeen",
+  "18": "eighteen", "19": "nineteen", "20": "twenty", "30": "thirty",
+  "40": "forty", "50": "fifty", "60": "sixty", "70": "seventy",
+  "80": "eighty", "90": "ninety", "100": "hundred",
+};
+
+function expandSpokenWord(raw: string): string[] {
+  const cleaned = raw
+    .normalize("NFC")
+    .replace(/[‘’`]/g, "'")
+    .toLocaleLowerCase("en")
+    .replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, "");
+  if (!cleaned) return [];
+  const mapped = CONTRACTIONS[cleaned] || NUMBER_WORDS[cleaned] || cleaned;
+  return mapped
+    .replace(/'/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+export function normalizeDictationTokens(text: string): string[] {
+  return text
+    .normalize("NFC")
+    .replace(/[—–\-/]/g, " ")
+    .split(/\s+/)
+    .flatMap(expandSpokenWord);
+}
+
+export type DictationWordFeedback = {
+  text: string;
+  matched: boolean;
+};
+
+export type DictationResult = {
+  score: number;
+  passed: boolean;
+  matchedCount: number;
+  expectedCount: number;
+  spokenCount: number;
+  words: DictationWordFeedback[];
+};
+
+export function scoreDictation(
+  expected: string,
+  spoken: string,
+): DictationResult {
+  const rawDisplayWords = expected.trim().split(/\s+/).filter(Boolean);
+  const expectedMapped = rawDisplayWords.map((word) => ({
+    raw: word,
+    tokens: word
+      .replace(/[—–\-/]/g, " ")
+      .split(/\s+/)
+      .flatMap(expandSpokenWord),
+  }));
+  const expectedTokens = expectedMapped.flatMap((item) => item.tokens);
+  const spokenTokens = normalizeDictationTokens(spoken);
+
+  if (!expectedTokens.length || !spokenTokens.length) {
+    return {
+      score: 0,
+      passed: false,
+      matchedCount: 0,
+      expectedCount: expectedTokens.length,
+      spokenCount: spokenTokens.length,
+      words: rawDisplayWords.map((text) => ({ text, matched: false })),
+    };
+  }
+
+  const m = expectedTokens.length;
+  const n = spokenTokens.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () =>
+    Array(n + 1).fill(0),
+  );
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (expectedTokens[i] === spokenTokens[j]) {
+        dp[i][j] = 1 + dp[i + 1][j + 1];
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const matchedExpectedIndices = new Set<number>();
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (expectedTokens[i] === spokenTokens[j]) {
+      matchedExpectedIndices.add(i);
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+
+  const matchedCount = matchedExpectedIndices.size;
+  const score = Math.round(((2 * matchedCount) / (m + n)) * 100);
+
+  let cursor = 0;
+  const words: DictationWordFeedback[] = expectedMapped.map((item) => {
+    const start = cursor;
+    const end = cursor + item.tokens.length;
+    cursor = end;
+    if (!item.tokens.length) return { text: item.raw, matched: true };
+    let matchedInWord = 0;
+    for (let k = start; k < end; k++) {
+      if (matchedExpectedIndices.has(k)) matchedInWord++;
+    }
+    return {
+      text: item.raw,
+      matched: matchedInWord === item.tokens.length,
+    };
+  });
+
+  return {
+    score,
+    passed: score > DICTATION_PASS_THRESHOLD,
+    matchedCount,
+    expectedCount: m,
+    spokenCount: n,
+    words,
+  };
+}
+
+export type ScriptToken = {
+  index: number;
+  raw: string;
+  clean: string;
+  leading: string;
+  trailing: string;
+  selectable: boolean;
+};
+
+export function tokenizeScriptLine(text: string): ScriptToken[] {
+  const parts = text.trim().split(/\s+/).filter(Boolean);
+  return parts.map((raw, index) => {
+    const match = /^([^A-Za-z0-9]*)([A-Za-z0-9](?:[A-Za-z0-9'’\-]*[A-Za-z0-9])?)([^A-Za-z0-9]*)$/.exec(raw);
+    if (!match) {
+      return { index, raw, clean: raw, leading: "", trailing: "", selectable: false };
+    }
+    return {
+      index,
+      raw,
+      leading: match[1],
+      clean: match[2],
+      trailing: match[3],
+      selectable: true,
+    };
+  });
+}
+
+export function extractSelectedPhrase(
+  tokens: ScriptToken[],
+  startIndex: number,
+  endIndex: number,
+): string {
+  const from = Math.max(0, Math.min(startIndex, endIndex));
+  const to = Math.min(tokens.length - 1, Math.max(startIndex, endIndex));
+  const slice = tokens.slice(from, to + 1);
+  if (!slice.length) return "";
+  if (slice.length === 1) return slice[0].clean;
+  return slice
+    .map((token, i) => {
+      if (i === 0) return token.clean + token.trailing;
+      if (i === slice.length - 1) return token.leading + token.clean;
+      return token.raw;
+    })
+    .join(" ")
+    .trim();
+}

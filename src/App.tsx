@@ -32,6 +32,9 @@ import {
   Clock,
   Plus,
   X,
+  Bookmark,
+  Trash2,
+  Pencil,
 } from "lucide-react";
 import { useApp } from "./lib/useApp";
 import { login, logout } from "./lib/firebase";
@@ -39,6 +42,9 @@ import {
   type Word,
   type Session as SessionType,
   type BatchRecord,
+  type LibraryReviewRecord,
+  type SavedVocabNote,
+  type ShadowingRecord,
   type SessionDraft,
   type LearningGroup,
   createSession,
@@ -49,8 +55,21 @@ import {
   restoreSession,
   checkpointSession,
   pendingReview,
+  pendingLibraryNotes,
+  pendingLibraryBatches,
+  libraryNotesOf,
+  libraryReviewsOf,
+  shadowingRecordsOf,
+  reviewedNoteIds,
+  addLibraryNote,
+  updateLibraryNote,
+  removeLibraryNote,
+  noteToWord,
   dailyStats,
   commitBatch,
+  commitLibraryReview,
+  commitShadowingRecord,
+  completedGoalDays,
   completedRecordFromDraft,
   learnedIds,
   emptyVideo,
@@ -117,7 +136,15 @@ export default function App() {
       draft: SessionDraft;
     } | null>(null),
     [start, setStart] = useState<"review" | "learn" | null>(null),
-    [wordTab, setWordTab] = useState("Learn"),
+    [wordTab, setWordTab] = useState("Library"),
+    [editingNote, setEditingNote] = useState<{
+      id: string;
+      text: string;
+      meaningVi: string;
+      exampleEn: string;
+      exampleVi: string;
+      lessonTitle: string;
+    } | null>(null),
     [batchGroup, setBatchGroup] = useState<LearningGroup>(() => {
       const saved = localStorage.getItem("engls-batch-group");
       return batchGroups.find((group) => group.id === saved)?.id || "all";
@@ -141,8 +168,17 @@ export default function App() {
   const discardingBatch = useRef(false);
   const recoveredCompletion = useRef<string | null>(null);
   const { data, words, lessons, profile, demo, today } = app,
-    stats = dailyStats(data, today),
-    pending = pendingReview(data, today),
+    stats = dailyStats(data, today, today),
+    legacyPending = pendingReview(data, today),
+    libraryNotes = libraryNotesOf(data),
+    reviewedLibrarySet = reviewedNoteIds(data),
+    pendingLibNotes = pendingLibraryNotes(data, today),
+    pendingLibBatches = pendingLibraryBatches(data, today),
+    shadowingRecords = shadowingRecordsOf(data),
+    libraryWords = libraryNotes.map((note) =>
+      noteToWord(note, words, libraryNotes),
+    ),
+    sessionCatalog = [...words, ...libraryWords],
     known = learnedIds(data),
     fresh = words.filter((w) => !known.has(w.id)),
     batchPool = fresh.filter(
@@ -162,11 +198,16 @@ export default function App() {
         Boolean(
           draft &&
           data.blockedSessionId !== (draft.attemptId || draft.id) &&
-          restoreSession(draft, words),
+          restoreSession(draft, sessionCatalog),
         ),
       )
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .find((draft) => !data.records.some((record) => record.id === draft.id)),
+      .find(
+        (draft) =>
+          !data.records.some((record) => record.id === draft.id) &&
+          !libraryReviewsOf(data).some((record) => record.id === draft.id),
+      ),
+    resumeTotalTasks = resumeDraft ? resumeDraft.wordIds.length * 4 : 40,
     previewBatch =
       resumeDraft?.mode === "learn"
         ? resumeDraft.wordIds
@@ -175,9 +216,7 @@ export default function App() {
         : learningBatch,
     growth = petGrowth(data, today),
     petStage = growthStage(growth.points),
-    completedDays = Object.keys(data.plans).filter(
-      (d) => dailyStats(data, d).meal,
-    ).length;
+    completedDays = completedGoalDays(data, today).length;
   const ranking = useRanking({
     uid: profile?.uid,
     displayName: profile?.displayName,
@@ -229,23 +268,33 @@ export default function App() {
       !draftKey ||
       !record ||
       data.records.some((saved) => saved.id === record.id) ||
+      libraryReviewsOf(data).some((saved) => saved.id === record.id) ||
       recoveredCompletion.current === record.id
     )
       return;
     recoveredCompletion.current = record.id;
-    void app
-      .saveCompletedBatch(record)
+    const persistPromise =
+      record.mode === "library-review"
+        ? app.saveCompletedLibraryReview({
+            id: record.id,
+            day: record.day,
+            noteIds: record.wordIds,
+            seconds: record.seconds,
+            completedAt: record.completedAt,
+          })
+        : app.saveCompletedBatch(record);
+    void persistPromise
       .then(() => {
         localStorage.removeItem(draftKey);
         setLocalDraft(null);
-        setNotice("Your completed batch and food ticket were saved.");
+        setNotice("Your completed session was saved.");
       })
       .catch(() => {
         setNotice(
-          "Your completed batch is still on this device. Try reopening the app to sync it.",
+          "Your completed session is still on this device. Try reopening the app to sync it.",
         );
       });
-  }, [app.phase, session, draftKey, savedLocal, data.records]);
+  }, [app.phase, session, draftKey, savedLocal, data.records, data.libraryReviews]);
   useEffect(() => {
     localStorage.setItem("engls-batch-group", batchGroup);
     localStorage.removeItem("engls-batch-topic");
@@ -359,8 +408,8 @@ export default function App() {
   }
   async function discardBatch() {
     if (!resumeDraft) throw Error("No unfinished batch was found.");
-    if (resumeDraft.completed.length === 40)
-      throw Error("Save your completed batch to keep its ticket.");
+    if (resumeDraft.completed.length === resumeDraft.wordIds.length * 4)
+      throw Error("Save your completed batch to keep your progress.");
     if (discardingBatch.current) return;
     discardingBatch.current = true;
     setDiscardBusy(true);
@@ -376,11 +425,11 @@ export default function App() {
       setSessionDraft(null);
       setDiscardPrompt(false);
       stopPronunciation();
-      go("words");
-      setNotice("Unfinished batch removed. You can start a new batch.");
+      go(resumeDraft.mode === "library-review" ? "today" : "words");
+      setNotice("Unfinished session removed. You can start again.");
     } catch (error) {
       setDiscardError(
-        (error as Error).message || "Could not remove the batch.",
+        (error as Error).message || "Could not remove the session.",
       );
       throw error;
     } finally {
@@ -390,11 +439,12 @@ export default function App() {
   }
   function resumeBatch() {
     if (!resumeDraft) return;
-    const restored = restoreSession(resumeDraft, words);
+    const restored = restoreSession(resumeDraft, sessionCatalog);
     if (!restored) return;
     const current = nextIntroduction(restored);
     const task = restored.queue[0];
-    const audioWord = current || words.find((word) => word.id === task?.wordId);
+    const audioWord =
+      current || sessionCatalog.find((word) => word.id === task?.wordId);
     if (
       resumeDraft.feedback === null &&
       audioWord &&
@@ -406,20 +456,47 @@ export default function App() {
     setSession(restored);
     window.scrollTo(0, 0);
   }
-  function begin(mode: "review" | "learn") {
-    if (resumeDraft) {
+  function startLibraryReview() {
+    if (resumeDraft?.mode === "library-review") {
       resumeBatch();
       return;
     }
-    if (mode === "learn" && pending.length) {
-      setNotice("Finish all required review before learning new words.");
+    const requirement = pendingLibBatches[0];
+    if (!requirement) {
+      setNotice("No pending Library words to review right now.");
+      return;
+    }
+    const batch = requirement.noteIds
+      .map((id) => libraryWords.find((w) => w.id === id))
+      .filter((w): w is Word => Boolean(w));
+    if (!batch.length) {
+      setNotice("Could not load your saved Library words.");
+      return;
+    }
+    const next = createSession(batch, "library-review", requirement.id, today);
+    playWordRecording(batch[0]);
+    checkpoint(
+      makeSessionDraft(next, {
+        answer: "",
+        tokens: [],
+        feedback: null,
+        seconds: 0,
+      }),
+    );
+    setSessionDraft(null);
+    setSession(next);
+    window.scrollTo(0, 0);
+  }
+  function begin(mode: "review" | "learn") {
+    if (resumeDraft) {
+      resumeBatch();
       return;
     }
     setStart(mode);
   }
   function startBatch() {
     if (!start) return;
-    const requirement = pending[0];
+    const requirement = legacyPending[0];
     const batch =
       start === "review"
         ? requirement?.wordIds
@@ -459,12 +536,37 @@ export default function App() {
   }
   async function complete(record: BatchRecord) {
     cancelDraftTimer();
-    const next = commitBatch(app.data, record);
+    if (record.mode === "library-review") {
+      const libRecord: LibraryReviewRecord = {
+        id: record.id,
+        day: record.day,
+        noteIds: record.wordIds,
+        seconds: record.seconds,
+        completedAt: record.completedAt,
+      };
+      const next = commitLibraryReview(app.data, libRecord);
+      await app.saveCompletedLibraryReview(libRecord);
+      if (draftKey) localStorage.removeItem(draftKey);
+      latestDraft.current = null;
+      setLocalDraft(null);
+      return dailyStats(next, record.day, today).meal;
+    }
     await app.saveCompletedBatch(record);
     if (draftKey) localStorage.removeItem(draftKey);
     latestDraft.current = null;
     setLocalDraft(null);
-    return dailyStats(next, record.day).meal;
+    return false;
+  }
+  async function handleSaveLibraryNote(note: SavedVocabNote) {
+    await app.save((old) => addLibraryNote(old, note), true);
+  }
+  async function handleRemoveLibraryNote(noteId: string) {
+    await app.save((old) => removeLibraryNote(old, noteId), true);
+  }
+  async function handleCompleteShadowing(record: ShadowingRecord) {
+    const next = commitShadowingRecord(app.data, record);
+    await app.saveCompletedShadowing(record);
+    return dailyStats(next, record.day, today).meal;
   }
   const save = (f: Parameters<typeof app.save>[0]) => {
     void app.save(f).catch(() => {});
@@ -579,9 +681,10 @@ export default function App() {
         initial={session}
         draft={sessionDraft}
         onClose={() => {
+          const wasLibrary = session.mode === "library-review";
           setSession(null);
           setSessionDraft(null);
-          go("words");
+          go(wasLibrary ? (pendingLibNotes.length ? "today" : "shadowing") : "words");
         }}
         onComplete={complete}
         onCheckpoint={checkpoint}
@@ -824,7 +927,7 @@ export default function App() {
                       <span className="pill">
                         {stats.meal
                           ? "Complete"
-                          : `${(pending.length === 0 ? 1 : 0) + (stats.learned > 0 ? 1 : 0)} / 2`}
+                          : `${(pendingLibNotes.length === 0 ? 1 : 0) + (stats.shadowingDone > 0 ? 1 : 0)} / 2`}
                       </span>
                     }
                   />
@@ -834,11 +937,11 @@ export default function App() {
                         <RefreshCw size={23} />
                       </div>
                       <div>
-                        <h3>Review your words</h3>
+                        <h3>Review saved Library words</h3>
                         <p>
                           {stats.total
-                            ? `${stats.reviewed} of ${stats.total} words reviewed`
-                            : "You’re all caught up"}
+                            ? `${stats.reviewed} of ${stats.total} saved words reviewed`
+                            : "You’re all caught up · No pending words"}
                         </p>
                         <ProgressBar
                           value={
@@ -848,57 +951,52 @@ export default function App() {
                           }
                         />
                       </div>
-                      {pending.length === 0 && <Check size={20} />}
+                      {pendingLibNotes.length === 0 && <Check size={20} />}
                     </div>
                     <div className="task-item">
                       <div className="task-icon">
-                        <BookOpen size={23} />
+                        <Headphones size={23} />
                       </div>
                       <div>
-                        <h3>Learn 10 new words</h3>
+                        <h3>Daily Shadowing (4 steps)</h3>
                         <p>
-                          {stats.learned
-                            ? "Choose another group or topic"
-                            : pending.length
-                              ? "After your daily review"
-                              : "Choose a word group"}
+                          {stats.shadowingDone > 0
+                            ? `${stats.shadowingDone} ${stats.shadowingDone === 1 ? "lesson" : "lessons"} completed today`
+                            : pendingLibNotes.length > 0
+                              ? "Unlocks after your Library review"
+                              : "Listen 3× · Script · Dictate >80% · Shadow"}
                         </p>
-                        <ProgressBar value={stats.learned ? 100 : 0} />
+                        <ProgressBar value={stats.shadowingDone > 0 ? 100 : 0} />
                       </div>
-                      {pending.length > 0 ? (
+                      {pendingLibNotes.length > 0 ? (
                         <Lock size={18} />
-                      ) : stats.learned > 0 ? (
+                      ) : stats.shadowingDone > 0 ? (
                         <Check size={20} />
                       ) : null}
                     </div>
                     <Button
-                      disabled={
-                        app.busy ||
-                        (!resumeDraft && !pending.length && fresh.length < 10)
-                      }
-                      onClick={() =>
-                        resumeDraft
-                          ? resumeBatch()
-                          : begin(pending.length ? "review" : "learn")
-                      }
+                      disabled={app.busy}
+                      onClick={() => {
+                        if (resumeDraft?.mode === "library-review") {
+                          resumeBatch();
+                        } else if (pendingLibNotes.length > 0) {
+                          startLibraryReview();
+                        } else {
+                          go("shadowing");
+                        }
+                      }}
                     >
-                      {resumeDraft
-                        ? resumeDraft.completed.length === 40
-                          ? `Finish saving ${resumeDraft.mode === "review" ? "review" : "learning"}`
-                          : `Resume ${resumeDraft.mode === "review" ? "review" : "learning"} · ${resumeDraft.completed.length}/40`
-                        : pending.length
-                          ? "Continue review"
-                          : stats.learned
-                            ? "Learn another batch"
-                            : "Learn 10 new words"}
+                      {resumeDraft?.mode === "library-review"
+                        ? resumeDraft.completed.length === resumeTotalTasks
+                          ? "Finish saving Library review"
+                          : `Resume Library review · ${resumeDraft.completed.length}/${resumeTotalTasks}`
+                        : pendingLibNotes.length > 0
+                          ? `Review ${pendingLibNotes.length} saved ${pendingLibNotes.length === 1 ? "word" : "words"}`
+                          : stats.shadowingDone > 0
+                            ? "Practice another Shadowing lesson"
+                            : "Start today’s Shadowing"}
                       <ArrowRight size={18} />
                     </Button>
-                    {!resumeDraft && !pending.length && fresh.length < 10 && (
-                      <p className="small muted">
-                        More words will appear when your administrator publishes
-                        them.
-                      </p>
-                    )}
                   </div>
                   <div className="meal-card">
                     <div className="meal-icon">
@@ -932,9 +1030,9 @@ export default function App() {
                   <div className="daily-quote">
                     <span>“</span>
                     <p>
-                      You don’t have to be perfect.
+                      Speak out loud every day.
                       <br />
-                      Just a little more curious.
+                      Fluency grows one sentence at a time.
                     </p>
                     <small>YOUR DAILY REMINDER</small>
                   </div>
@@ -944,59 +1042,193 @@ export default function App() {
           ) : page === "words" ? (
             <>
               <div className="page-intro">
-                <span className="eyebrow">WORDS THAT STAY WITH YOU</span>
+                <span className="eyebrow">LIBRARY & OPTIONAL VOCABULARY</span>
                 <h1>
-                  A growing vocabulary.
+                  Words you collect.
                   <br />
-                  <em>A world of possibilities.</em>
+                  <em>Practice at your own pace.</em>
                 </h1>
               </div>
               <div className="segmented word-tabs">
-                {["Learn", "My words"].map((t) => (
+                {["Library", "Practice", "My words"].map((t) => (
                   <button
                     key={t}
                     onClick={() => setWordTab(t)}
                     className={wordTab === t ? "selected" : ""}
                   >
-                    {t === "Learn" ? <BookOpen size={18} /> : <BookmarkIcon />}
+                    {t === "Library" ? (
+                      <Bookmark size={17} />
+                    ) : t === "Practice" ? (
+                      <BookOpen size={17} />
+                    ) : (
+                      <BookmarkIcon />
+                    )}
                     {t}
+                    {t === "Library" && <span>{libraryNotes.length}</span>}
                     {t === "My words" && <span>{known.size}</span>}
                   </button>
                 ))}
               </div>
-              {wordTab === "Learn" ? (
+              {wordTab === "Library" ? (
                 <>
-                  {resumeDraft && (
+                  {pendingLibNotes.length > 0 && (
+                    <section className="card resume-batch">
+                      <div>
+                        <span className="eyebrow">DAILY REVIEW BEFORE SHADOWING</span>
+                        <h2>
+                          {pendingLibNotes.length} saved{" "}
+                          {pendingLibNotes.length === 1 ? "word" : "words"} ready
+                          to review
+                        </h2>
+                        <p>
+                          Practise your saved words across all 4 skills to unlock
+                          today’s Shadowing lesson.
+                        </p>
+                      </div>
+                      <div className="resume-batch-actions">
+                        <Button onClick={startLibraryReview}>
+                          {resumeDraft?.mode === "library-review"
+                            ? "Resume Library review"
+                            : "Start Library review"}{" "}
+                          <ArrowRight size={18} />
+                        </Button>
+                      </div>
+                    </section>
+                  )}
+                  <label className="search">
+                    <Search size={19} />
+                    <input
+                      placeholder="Search saved words, meanings, or lessons"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                    />
+                  </label>
+                  <div className="word-list">
+                    {[...libraryNotes]
+                      .sort((a, b) => b.createdAt - a.createdAt)
+                      .filter((n) =>
+                        `${n.text} ${n.meaningVi} ${n.lessonTitle} ${n.exampleEn}`
+                          .toLowerCase()
+                          .includes(search.toLowerCase()),
+                      )
+                      .map((note) => {
+                        const isPending =
+                          note.savedDay < today &&
+                          !reviewedLibrarySet.has(note.id);
+                        const isReviewed = reviewedLibrarySet.has(note.id);
+                        const asWord = noteToWord(note, words, libraryNotes);
+                        return (
+                          <div className="word-row card library-note-row" key={note.id}>
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`Play ${note.text}`}
+                              onClick={() => playWordRecording(asWord)}
+                            >
+                              <Volume2 size={18} />
+                            </button>
+                            <div className="library-note-body">
+                              <h3>
+                                {note.text}
+                                {note.partOfSpeech && (
+                                  <span>{note.partOfSpeech}</span>
+                                )}
+                              </h3>
+                              <p>{note.meaningVi}</p>
+                              <small className="muted">
+                                “{note.exampleEn}” · {note.lessonTitle} ·{" "}
+                                {note.savedDay}
+                              </small>
+                            </div>
+                            <div className="library-note-actions">
+                              <span
+                                className={
+                                  "pill" +
+                                  (isPending
+                                    ? " pill-pending"
+                                    : isReviewed
+                                      ? " pill-done"
+                                      : "")
+                                }
+                              >
+                                {isPending
+                                  ? "Review due"
+                                  : isReviewed
+                                    ? "Reviewed"
+                                    : "Saved today"}
+                              </span>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label={`Edit ${note.text}`}
+                                onClick={() =>
+                                  setEditingNote({
+                                    id: note.id,
+                                    text: note.text,
+                                    meaningVi: note.meaningVi,
+                                    exampleEn: note.exampleEn,
+                                    exampleVi: note.exampleVi,
+                                    lessonTitle: note.lessonTitle,
+                                  })
+                                }
+                              >
+                                <Pencil size={16} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                aria-label={`Delete ${note.text}`}
+                                onClick={() =>
+                                  void handleRemoveLibraryNote(note.id)
+                                }
+                              >
+                                <Trash2 size={16} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                  {!libraryNotes.length && (
+                    <Empty title="Your Shadowing Library is empty">
+                      During Step 2 of any Shadowing lesson, tap a word or phrase
+                      in the script to save it here for tomorrow’s review.
+                    </Empty>
+                  )}
+                </>
+              ) : wordTab === "Practice" ? (
+                <>
+                  {resumeDraft && resumeDraft.mode !== "library-review" && (
                     <section className="card resume-batch">
                       <div>
                         <span className="eyebrow">
-                          {resumeDraft.completed.length === 40
+                          {resumeDraft.completed.length === resumeTotalTasks
                             ? "ONE LAST STEP"
                             : "PICK UP WHERE YOU LEFT OFF"}
                         </span>
                         <h2>
-                          {resumeDraft.completed.length === 40
+                          {resumeDraft.completed.length === resumeTotalTasks
                             ? "Your completed batch is ready to save."
                             : resumeDraft.mode === "review"
-                              ? "Your review is waiting."
+                              ? "Your vocabulary review is waiting."
                               : "Your new words are waiting."}
                         </h2>
                         <p>
                           {resumeDraft.mode === "learn" &&
                           resumeDraft.introduced.length < 10
                             ? `${resumeDraft.introduced.length} of 10 words introduced`
-                            : `${resumeDraft.completed.length} of 40 tasks complete`}
+                            : `${resumeDraft.completed.length} of ${resumeTotalTasks} tasks complete`}
                           {resumeDraft.answer ? " · Your answer is saved" : ""}
                         </p>
                       </div>
                       <div className="resume-batch-actions">
                         <Button onClick={resumeBatch}>
-                          {resumeDraft.completed.length === 40
+                          {resumeDraft.completed.length === resumeTotalTasks
                             ? "Finish saving"
                             : "Resume batch"}{" "}
                           <ArrowRight size={18} />
                         </Button>
-                        {resumeDraft.completed.length < 40 && (
+                        {resumeDraft.completed.length < resumeTotalTasks && (
                           <button
                             type="button"
                             className="discard-batch-link"
@@ -1013,24 +1245,12 @@ export default function App() {
                   )}
                   <div className="words-layout">
                     <div className="words-review-column">
-                      <div className="meal-card">
-                        <Ticket size={26} />
-                        <div>
-                          <b>Today’s meal</b>
-                          <p>
-                            {stats.tickets} / {stats.required} tickets ·{" "}
-                            {stats.meal
-                              ? "Already enjoyed"
-                              : "A little motivation for you both"}
-                          </p>
-                        </div>
-                      </div>
                       <div className="card review-card">
                         <div className="review-card-heading">
                           <div>
-                            <h2>Today’s review</h2>
+                            <h2>Optional vocab review</h2>
                             <p className="muted">
-                              {stats.total} words to review today
+                              Free extra review · Does not lock your daily task
                             </p>
                           </div>
                           <span className="round-icon">
@@ -1038,31 +1258,26 @@ export default function App() {
                           </span>
                         </div>
                         <div className="review-count">
-                          <b>{stats.reviewed}</b>
-                          <span>/ {stats.total} words reviewed</span>
+                          <b>{legacyPending.length * 10}</b>
+                          <span>words available to review</span>
                         </div>
-                        <ProgressBar
-                          value={
-                            stats.total
-                              ? (stats.reviewed / stats.total) * 100
-                              : 100
-                          }
-                        />
                         <Button
+                          secondary
                           disabled={
                             app.busy ||
                             (resumeDraft
                               ? resumeDraft.mode !== "review"
-                              : !pending.length)
+                              : !legacyPending.length)
                           }
                           onClick={() => begin("review")}
                         >
                           {resumeDraft?.mode === "review"
                             ? "Resume review"
-                            : pending.length
-                              ? "Start review"
-                              : "All caught up"}
-                          {pending.length || resumeDraft?.mode === "review" ? (
+                            : legacyPending.length
+                              ? "Practice review"
+                              : "No old batches waiting"}
+                          {legacyPending.length ||
+                          resumeDraft?.mode === "review" ? (
                             <ArrowRight size={18} />
                           ) : (
                             <Check size={18} />
@@ -1071,7 +1286,7 @@ export default function App() {
                       </div>
                     </div>
                     <div className="card new-words-card">
-                      <span className="eyebrow">YOUR NEXT CHAPTER</span>
+                      <span className="eyebrow">FREE VOCABULARY PRACTICE</span>
                       <div className="book-decoration">
                         <BookOpen size={70} strokeWidth={1.3} />
                         <span>✦</span>
@@ -1079,7 +1294,7 @@ export default function App() {
                       <h2>
                         10 new words.
                         <br />
-                        So much to say.
+                        Anytime you like.
                       </h2>
                       <p className="muted">
                         {previewBatch.length
@@ -1097,34 +1312,24 @@ export default function App() {
                       </div>
                       <p className="small muted">
                         {resumeDraft
-                          ? "Pick up your paused batch first."
-                          : pending.length
-                            ? "Finish your remaining review to unlock."
-                            : learningBatch.length >= 10
-                              ? "Choose your word group before you begin."
-                              : fresh.length >= 10
-                                ? `Only ${batchPool.length} new words in ${batchGroupLabel}. Choose another group.`
-                                : "Ask your administrator to publish more vocabulary."}
+                          ? "Pick up your paused session first."
+                          : learningBatch.length >= 10
+                            ? "Optional practice — choose any word group freely."
+                            : fresh.length >= 10
+                              ? `Only ${batchPool.length} new words in ${batchGroupLabel}. Choose another group.`
+                              : "Ask your administrator to publish more vocabulary."}
                       </p>
                       <Button
                         disabled={
                           (resumeDraft
                             ? resumeDraft.mode !== "learn"
-                            : pending.length > 0 || fresh.length < 10) ||
-                          app.busy
+                            : fresh.length < 10) || app.busy
                         }
                         onClick={() => begin("learn")}
                       >
-                        {resumeDraft?.mode === "learn" ? (
-                          "Resume learning"
-                        ) : pending.length ? (
-                          <>
-                            <Lock size={17} />
-                            Batch locked
-                          </>
-                        ) : (
-                          "Choose batch"
-                        )}
+                        {resumeDraft?.mode === "learn"
+                          ? "Resume learning"
+                          : "Choose batch"}
                       </Button>
                     </div>
                   </div>
@@ -1194,8 +1399,20 @@ export default function App() {
             <Shadowing
               demo={demo}
               uid={app.user?.uid || "demo"}
+              today={today}
               theme={theme}
               onToggleTheme={toggleTheme}
+              words={words}
+              library={libraryNotes}
+              shadowingRecords={shadowingRecords}
+              pendingReviewCount={pendingLibNotes.length}
+              onStartLibraryReview={startLibraryReview}
+              onSaveNote={handleSaveLibraryNote}
+              onRemoveNote={handleRemoveLibraryNote}
+              onCompleteLesson={handleCompleteShadowing}
+              petName={data.pet.name}
+              dailyStatsInfo={stats}
+              onBackToToday={() => go("today")}
             />
           ) : page === "ranking" ? (
             <Ranking
@@ -1461,11 +1678,64 @@ export default function App() {
           </form>
         </Modal>
       )}
+      {editingNote && (
+        <Modal
+          title="Edit Library word"
+          onClose={() => setEditingNote(null)}
+        >
+          <form
+            className="shadow-note-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!editingNote.text.trim() || !editingNote.meaningVi.trim())
+                return;
+              void app
+                .save((old) =>
+                  updateLibraryNote(old, editingNote.id, {
+                    text: editingNote.text,
+                    meaningVi: editingNote.meaningVi,
+                  }),
+                )
+                .then(() => setEditingNote(null))
+                .catch(() => {});
+            }}
+          >
+            <label>
+              <span>Word or phrase</span>
+              <input
+                value={editingNote.text}
+                onChange={(e) =>
+                  setEditingNote({ ...editingNote, text: e.target.value })
+                }
+                required
+              />
+            </label>
+            <label>
+              <span>Vietnamese meaning</span>
+              <input
+                value={editingNote.meaningVi}
+                onChange={(e) =>
+                  setEditingNote({ ...editingNote, meaningVi: e.target.value })
+                }
+                required
+              />
+            </label>
+            <div className="shadow-note-context">
+              <small>FROM {editingNote.lessonTitle.toUpperCase()}</small>
+              <p>{editingNote.exampleEn}</p>
+              <p className="muted">{editingNote.exampleVi}</p>
+            </div>
+            <Button type="submit" disabled={app.busy}>
+              Save changes
+            </Button>
+          </form>
+        </Modal>
+      )}
       {topic && (
         <Modal title={topic} onClose={() => setTopic(null)}>
           <p className="muted">
-            A preview of this topic. Finish your required review to start a new
-            batch.
+            A preview of this topic. Practise vocabulary freely anytime in the
+            Practice tab.
           </p>
           <div className="word-list">
             {words
@@ -1537,12 +1807,14 @@ export default function App() {
                     );
                     setAccount(false);
                     setSession(null);
-                    setWordTab("Learn");
-                    go("words");
+                    setWordTab("Library");
+                    go("today");
                   }}
                 >
-                  <option value="fresh">Learn ten new phrases</option>
-                  <option value="review">Review yesterday’s ten phrases</option>
+                  <option value="fresh">Fresh day (Shadowing unlocked)</option>
+                  <option value="review">
+                    With 3 saved Library words from yesterday
+                  </option>
                 </select>
               </label>
               <p className="small muted">

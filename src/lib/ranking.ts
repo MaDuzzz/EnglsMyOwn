@@ -1,13 +1,16 @@
 import {
-  dailyStats,
+  completedGoalDays,
+  libraryNotesOf,
+  libraryReviewsOf,
   petGrowth,
   previousDay,
+  shadowingRecordsOf,
   streak,
   type Learning,
 } from "./model";
 import { appearanceOf, growthStage } from "./pets";
 
-export type RankingMetric = "points" | "streak" | "words";
+export type RankingMetric = "points" | "streak" | "lessons";
 export type RankingEntry = {
   uid: string;
   displayName: string;
@@ -19,8 +22,10 @@ export type RankingEntry = {
   weekPoints: number;
   weekDays: number;
   weekWords: number;
+  weekLessons?: number;
   monthKey: string;
   monthWords: number;
+  monthLessons?: number;
   bestStreak: number;
   currentStreak: number;
   lastGoalDay: string;
@@ -40,19 +45,14 @@ export function addDays(day: string, count: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-export function bestStreakOf(data: Learning): {
+export function bestStreakOf(
+  data: Learning,
+  today?: string,
+): {
   best: number;
   lastGoalDay: string;
 } {
-  // A goal day necessarily includes a completed new-word batch. Check only
-  // those dates instead of scanning every date since the first account login.
-  const days = [
-    ...new Set(
-      data.records.filter((r) => r.mode === "learn").map((r) => r.day),
-    ),
-  ]
-    .filter((day) => dailyStats(data, day).meal)
-    .sort();
+  const days = completedGoalDays(data, today);
   let best = 0;
   let run = 0;
   let previous = "";
@@ -72,17 +72,38 @@ export function rankingEntry(
 ): RankingEntry {
   const weekKey = weekStart(today);
   const monthKey = today.slice(0, 7);
-  const unique = [
-    ...new Map(data.records.map((record) => [record.id, record])).values(),
+  const uniqueShadowing = [
+    ...new Map(
+      shadowingRecordsOf(data).map((record) => [record.id, record]),
+    ).values(),
   ];
-  const weekly = unique.filter(
+  const uniqueLibReviews = [
+    ...new Map(
+      libraryReviewsOf(data).map((record) => [record.id, record]),
+    ).values(),
+  ];
+  const weeklyShadowing = uniqueShadowing.filter(
     (record) => record.day >= weekKey && record.day <= today,
   );
-  const monthly = unique.filter(
+  const monthlyShadowing = uniqueShadowing.filter(
     (record) => record.day.startsWith(monthKey) && record.day <= today,
   );
-  const { best, lastGoalDay } = bestStreakOf(data);
+  const weeklyLibReviews = uniqueLibReviews.filter(
+    (record) => record.day >= weekKey && record.day <= today,
+  );
+  const notes = libraryNotesOf(data);
+  const weeklyNotes = notes.filter(
+    (note) => note.savedDay >= weekKey && note.savedDay <= today,
+  );
+  const monthlyNotes = notes.filter(
+    (note) => note.savedDay.startsWith(monthKey) && note.savedDay <= today,
+  );
+  const { best, lastGoalDay } = bestStreakOf(data, today);
   const growth = petGrowth(data, today);
+  const weekDays = new Set([
+    ...weeklyShadowing.map((record) => record.day),
+    ...weeklyLibReviews.map((record) => record.day),
+  ]).size;
   return {
     uid,
     displayName: displayName.trim().slice(0, 40) || "Learner",
@@ -91,14 +112,13 @@ export function rankingEntry(
     petName: data.pet.name.trim().slice(0, 24) || "Mochi",
     petAgeDays: growth.ageDays,
     weekKey,
-    weekPoints: weekly.reduce(
-      (sum, record) => sum + (record.mode === "learn" ? 20 : 10),
-      0,
-    ),
-    weekDays: new Set(weekly.map((record) => record.day)).size,
-    weekWords: weekly.filter((record) => record.mode === "learn").length * 10,
+    weekPoints: weeklyShadowing.length * 25 + weeklyLibReviews.length * 10,
+    weekDays,
+    weekWords: weeklyNotes.length,
+    weekLessons: weeklyShadowing.length,
     monthKey,
-    monthWords: monthly.filter((record) => record.mode === "learn").length * 10,
+    monthWords: monthlyNotes.length,
+    monthLessons: monthlyShadowing.length,
     bestStreak: best,
     currentStreak: streak(data, today),
     lastGoalDay,
@@ -112,8 +132,8 @@ export function metricValue(
   today: string,
 ): number {
   if (metric === "streak") return entry.bestStreak;
-  if (metric === "words")
-    return entry.monthKey === today.slice(0, 7) ? entry.monthWords : 0;
+  if (metric === "lessons")
+    return entry.monthKey === today.slice(0, 7) ? entry.monthLessons || 0 : 0;
   return entry.weekKey === weekStart(today) ? entry.weekPoints : 0;
 }
 
@@ -121,6 +141,10 @@ export function currentStreakOf(entry: RankingEntry, today: string): number {
   return entry.lastGoalDay === today || entry.lastGoalDay === previousDay(today)
     ? entry.currentStreak
     : 0;
+}
+
+export function weeklyLessonsOf(entry: RankingEntry, today: string): number {
+  return entry.weekKey === weekStart(today) ? entry.weekLessons || 0 : 0;
 }
 
 export function weeklyWordsOf(entry: RankingEntry, today: string): number {

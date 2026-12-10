@@ -17,10 +17,13 @@ import { projectWord } from "./content";
 import {
   emptyLearning,
   dayKey,
-  planFor,
   preserveCompletedBatches,
   commitBatch,
+  commitLibraryReview,
+  commitShadowingRecord,
   type BatchRecord,
+  type LibraryReviewRecord,
+  type ShadowingRecord,
   type Learning,
   type Word,
   type Lesson,
@@ -260,6 +263,75 @@ export function useApp() {
       setBusy(false);
     }
   }
+  async function saveCompletedLibraryReview(record: LibraryReviewRecord) {
+    setBusy(true);
+    try {
+      if (demo) {
+        await save((old) => commitLibraryReview(old, record), true);
+        setError("");
+        return;
+      }
+      if (!db || !user || phase !== "ready")
+        throw Error("Your account is not approved.");
+      const current = dataRef.current;
+      const next = commitLibraryReview(current, record);
+      if (next === current) {
+        setError("");
+        return;
+      }
+      const ref = doc(db, "learning", user.uid);
+      try {
+        await updateDoc(ref, {
+          libraryReviews: arrayUnion(record),
+          activeSession: null,
+        });
+      } catch (error) {
+        if ((error as { code?: string }).code !== "not-found") throw error;
+        await setDoc(ref, next);
+      }
+      applyLearning(next);
+      setError("");
+    } catch (error) {
+      setError((error as Error).message);
+      throw error;
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function saveCompletedShadowing(record: ShadowingRecord) {
+    setBusy(true);
+    try {
+      if (demo) {
+        await save((old) => commitShadowingRecord(old, record), true);
+        setError("");
+        return;
+      }
+      if (!db || !user || phase !== "ready")
+        throw Error("Your account is not approved.");
+      const current = dataRef.current;
+      const next = commitShadowingRecord(current, record);
+      if (next === current) {
+        setError("");
+        return;
+      }
+      const ref = doc(db, "learning", user.uid);
+      try {
+        await updateDoc(ref, {
+          shadowingRecords: arrayUnion(record),
+        });
+      } catch (error) {
+        if ((error as { code?: string }).code !== "not-found") throw error;
+        await setDoc(ref, next);
+      }
+      applyLearning(next);
+      setError("");
+    } catch (error) {
+      setError((error as Error).message);
+      throw error;
+    } finally {
+      setBusy(false);
+    }
+  }
   async function clearActiveSession(attemptId: string) {
     if (demo) {
       await save(
@@ -295,14 +367,6 @@ export function useApp() {
     });
     setError("");
   }
-  useEffect(() => {
-    if (phase === "ready" && !data.plans[today])
-      void save((old) =>
-        old.plans[today]
-          ? old
-          : { ...old, plans: { ...old.plans, [today]: planFor(old, today) } },
-      ).catch(() => {});
-  }, [phase, today, data.plans]);
   async function resetPreview() {
     if (import.meta.env.DEV && demo) {
       const { pilotLearning } = await import("../data/pilot");
@@ -329,6 +393,8 @@ export function useApp() {
     busy,
     save,
     saveCompletedBatch,
+    saveCompletedLibraryReview,
+    saveCompletedShadowing,
     clearActiveSession,
     refreshContent: () => setContentRevision((value) => value + 1),
     resetPreview,

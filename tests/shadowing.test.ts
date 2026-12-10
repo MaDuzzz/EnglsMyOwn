@@ -1,6 +1,10 @@
 import {
+  DICTATION_PASS_THRESHOLD,
+  extractSelectedPhrase,
   programDuration,
+  scoreDictation,
   shadowingPosition,
+  tokenizeScriptLine,
   validateShadowingImport,
 } from "../src/lib/shadowing";
 import { describe, expect, it } from "vitest";
@@ -85,5 +89,47 @@ describe("shadowing lesson", () => {
     expect(shadowingPosition(next, 30 + 216 + 1, 7)).toMatchObject({
       stage: "Next round", line: 12,
     });
+  });
+});
+
+describe("dictation scoring and script selection", () => {
+  it("scores exact and contraction-equivalent dictation at 100%", () => {
+    const exact = scoreDictation(
+      "I'm sorry, I don't think we can make it at 10.",
+      "I am sorry I do not think we can make it at ten",
+    );
+    expect(exact.score).toBe(100);
+    expect(exact.passed).toBe(true);
+    expect(exact.words.every((w) => w.matched)).toBe(true);
+  });
+
+  it("passes above 80% and rejects at or below 80%", () => {
+    const almost = scoreDictation(
+      "Give me a quick second to catch my breath before we start.",
+      "Give me a second to catch my breath before we start",
+    );
+    expect(almost.score).toBeGreaterThan(DICTATION_PASS_THRESHOLD);
+    expect(almost.passed).toBe(true);
+
+    const low = scoreDictation(
+      "Give me a quick second to catch my breath before we start.",
+      "Give me a second before we start",
+    );
+    expect(low.score).toBeLessThanOrEqual(DICTATION_PASS_THRESHOLD);
+    expect(low.passed).toBe(false);
+
+    const repeatedCheat = scoreDictation(
+      "Thank you so much.",
+      "Thank you so much thank you so much",
+    );
+    expect(repeatedCheat.score).toBeLessThanOrEqual(DICTATION_PASS_THRESHOLD);
+    expect(repeatedCheat.passed).toBe(false);
+  });
+
+  it("tokenizes script lines and extracts clean single words or phrases", () => {
+    const tokens = tokenizeScriptLine("Sorry, I'm running a bit late today!");
+    expect(extractSelectedPhrase(tokens, 0, 0)).toBe("Sorry");
+    expect(extractSelectedPhrase(tokens, 2, 5)).toBe("running a bit late");
+    expect(extractSelectedPhrase(tokens, 6, 6)).toBe("today");
   });
 });

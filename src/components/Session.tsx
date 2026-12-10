@@ -177,9 +177,13 @@ export default function Session({
     word =
       introWord ||
       (task ? s.words.find((w) => w.id === task.wordId)! : s.words[0]);
+  const totalWords = s.words.length,
+    totalTasks = totalWords * 4,
+    isReview = s.mode === "review" || s.mode === "library-review",
+    isDailyLibrary = s.mode === "library-review";
   const intro = Boolean(introWord),
     refresher = !intro && Boolean(task?.refresher),
-    complete = s.completed.length === 40;
+    complete = s.completed.length === totalTasks;
   const playback = useSyncExternalStore(
     subscribePlayback,
     playbackSnapshot,
@@ -192,7 +196,7 @@ export default function Session({
     playback.key === word.id &&
     (playback.status === "loading" || playback.status === "error");
   const timedQuestion =
-    s.mode === "review" && !intro && !refresher && !complete && !!task;
+    isReview && !intro && !refresher && !complete && !!task;
   const questionSeconds = task ? reviewQuestionSeconds(task.kind) : 0;
   const remaining =
     timer.taskId === task?.id ? timer.remaining : questionSeconds;
@@ -239,7 +243,7 @@ export default function Session({
   }, [s, answer, tokens, feedback, saved]);
   useEffect(() => {
     if (
-      s.mode !== "review" ||
+      !isReview ||
       task?.kind !== "listen" ||
       feedback !== null ||
       textFallback
@@ -252,7 +256,7 @@ export default function Session({
       (playback.status !== "loading" && playback.status !== "playing")
     )
       playWordRecording(word);
-  }, [s.mode, task?.id, feedback, word, textFallback]);
+  }, [isReview, task?.id, feedback, word, textFallback]);
   useEffect(() => {
     if (feedback === null) return;
     feedbackRef.current?.scrollIntoView({
@@ -388,7 +392,7 @@ export default function Session({
       stopFeedbackVoice();
       readNextStep(following);
     }
-    if (following.completed.length === 40) celebrateCompletion();
+    if (following.completed.length === totalTasks) celebrateCompletion();
     gradedRef.current = false;
     setTimer({
       taskId: following.queue[0]?.id || "",
@@ -587,7 +591,7 @@ export default function Session({
       { duration: 280, easing: "cubic-bezier(.3,.7,.2,1)", fill: "forwards" },
     );
     panelAnimation.current = animation;
-    if (following.completed.length === 40) celebrateCompletion();
+    if (following.completed.length === totalTasks) celebrateCompletion();
     void animation.finished
       .then(() => {
         if (panelAnimation.current !== animation) return;
@@ -730,12 +734,16 @@ export default function Session({
         </button>
         <b>
           {complete
-            ? "Batch complete"
-            : s.mode === "review"
-              ? `Review · Round ${s.round} of 4`
-              : intro
-                ? `Meet the words · ${s.introduced.length + 1} of 10`
-                : `Practice · Round ${s.round} of 4`}
+            ? isDailyLibrary
+              ? "Library review complete"
+              : "Batch complete"
+            : isDailyLibrary
+              ? `Library review · Round ${s.round} of 4`
+              : s.mode === "review"
+                ? `Review · Round ${s.round} of 4`
+                : intro
+                  ? `Meet the words · ${s.introduced.length + 1} of ${totalWords}`
+                  : `Practice · Round ${s.round} of 4`}
         </b>
         <button
           className="icon-btn"
@@ -749,7 +757,7 @@ export default function Session({
           <X />
         </button>
       </header>
-      <Road count={displayed} />
+      <Road count={displayed} total={totalTasks} />
       {(feedback === true || complete) && <Celebration complete={complete} />}
       {complete ? (
         <div className="session-result">
@@ -763,10 +771,14 @@ export default function Session({
             <div className="result-pet-scene">
               <Pet pet={pet} theme={theme} stage={petStage} preview />
             </div>
-          ) : (
+          ) : isDailyLibrary ? (
             <div className="ticket-hero">
               <Ticket size={70} />
               <strong>+1</strong>
+            </div>
+          ) : (
+            <div className="ticket-hero">
+              <BookOpen size={64} />
             </div>
           )}
           <div className="card">
@@ -774,24 +786,32 @@ export default function Session({
               {saved
                 ? meal
                   ? `${pet.name} has been fed!`
-                  : "One food ticket earned"
-                : "40 tasks. All yours."}
+                  : isDailyLibrary
+                    ? "One food ticket earned"
+                    : "Practice batch complete"
+                : `${totalTasks} tasks. All yours.`}
             </h2>
             <p>
               {saved
-                ? `${Math.min(tickets, required)} / ${required} tickets earned`
+                ? isDailyLibrary
+                  ? `${Math.min(tickets, required)} / ${required} daily tickets earned`
+                  : `${totalWords} words practised`
                 : error
                   ? "Completed on this device. Cloud save needs another try."
-                  : "Saving your completed batch and food ticket…"}
+                  : "Saving your completed session…"}
             </p>
-            <ProgressBar value={saved ? (tickets / required) * 100 : 100} />
+            {isDailyLibrary && (
+              <ProgressBar value={saved ? (tickets / required) * 100 : 100} />
+            )}
             {saved && (
               <p>
                 {meal
                   ? "Your daily meal was exchanged automatically."
-                  : s.mode === "review"
-                    ? "Keep going to earn today’s meal."
-                    : "Your ten words are now in My words."}
+                  : isDailyLibrary
+                    ? "Your library words are fresh — now move on to today’s Shadowing!"
+                    : s.mode === "learn"
+                      ? `Your ${totalWords} words are now in My words.`
+                      : "Great extra vocabulary practice."}
               </p>
             )}
           </div>
@@ -801,7 +821,9 @@ export default function Session({
             </p>
           )}
           {saved ? (
-            <Button onClick={leave}>Back to Words</Button>
+            <Button onClick={leave}>
+              {isDailyLibrary ? "Continue to Shadowing" : "Back to Words"}
+            </Button>
           ) : (
             <Button disabled={saving} onClick={() => void finish()}>
               {saving ? "Saving…" : "Retry saving"}
@@ -818,10 +840,10 @@ export default function Session({
           <div className="exercise-title">
             <span className="eyebrow">
               {intro
-                ? `MEET WORD ${s.introduced.length + 1} OF 10`
+                ? `MEET WORD ${s.introduced.length + 1} OF ${totalWords}`
                 : refresher
                   ? "A QUICK REFRESH"
-                  : `QUESTION ${s.completed.length + 1} OF 40${timedQuestion ? ` · ${questionSeconds} SECONDS` : ""}`}
+                  : `QUESTION ${s.completed.length + 1} OF ${totalTasks}${timedQuestion ? ` · ${questionSeconds} SECONDS` : ""}`}
             </span>
             <h1>
               {intro
@@ -879,7 +901,7 @@ export default function Session({
                 <div className="intro-progress">
                   <span>First, meet all ten words. Practice comes next.</span>
                   <ProgressBar
-                    value={(s.introduced.length / 10) * 100}
+                    value={(s.introduced.length / totalWords) * 100}
                     label="Words introduced"
                   />
                 </div>

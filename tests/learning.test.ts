@@ -14,12 +14,21 @@ import {
   emptyLearning,
   planFor,
   pendingReview,
+  addLibraryNote,
+  updateLibraryNote,
+  removeLibraryNote,
+  pendingLibraryNotes,
+  pendingLibraryBatches,
+  noteToWord,
   commitBatch,
+  commitLibraryReview,
+  commitShadowingRecord,
   completedRecordFromDraft,
   preserveCompletedBatches,
   dailyStats,
   tasksFor,
   petGrowth,
+  streak,
   shuffledTokens,
 } from "../src/lib/model";
 import { words } from "../src/data/demo";
@@ -123,11 +132,6 @@ describe("word sessions", () => {
     expect(committed.activeSession).toBeNull();
     expect(preserveCompletedBatches(committed, old)).toBe(committed);
     expect(preserveCompletedBatches(old, committed)).toBe(committed);
-    expect(dailyStats(committed, day)).toMatchObject({
-      reviewed: 20,
-      total: 20,
-      tickets: 2,
-    });
     expect(pendingReview(committed, day)).toHaveLength(0);
   });
   it("mixes available word types without depending on import order", () => {
@@ -386,12 +390,16 @@ describe("assignment, gating and rewards", () => {
     seconds: 400,
     completedAt: "",
   };
-  it("blocks new learning while older review remains even with no yesterday words", () => {
+  it("allows optional vocabulary learning freely without blocking on old review", () => {
     const s = { ...emptyLearning(), records: [source] };
     expect(pendingReview(s, day)).toHaveLength(1);
-    expect(() => commitBatch(s, { ...source, id: "new", day })).toThrow(
-      "Finish all required review",
-    );
+    const next = commitBatch(s, {
+      ...source,
+      id: "new",
+      day,
+      wordIds: words.slice(10).map((w) => w.id),
+    });
+    expect(next.records).toHaveLength(2);
   });
   it("carries unfinished review forward without duplicate source batches", () => {
     let s = { ...emptyLearning(), records: [source] };
@@ -399,37 +407,117 @@ describe("assignment, gating and rewards", () => {
     expect(planFor(s, day)).toHaveLength(1);
     expect(planFor(s, day)[0].id).toContain("2026-10-29");
   });
-  it("awards only one ticket per batch and feeds only after review plus new batch", () => {
-    let s = { ...emptyLearning(), records: [source] };
-    s.plans[day] = planFor(s, day);
-    const r = {
-      ...source,
-      id: s.plans[day][0].id,
-      day,
-      mode: "review" as const,
-    };
-    s = commitBatch(s, r);
-    expect(dailyStats(s, day)).toMatchObject({
+  it("runs daily task via Library review + 4-step Shadowing and feeds pet automatically", () => {
+    const yesterday = "2026-12-09";
+    const today = "2026-12-10";
+    let s = emptyLearning();
+    // Save 3 notes during yesterday's Shadowing lesson
+    for (let i = 1; i <= 3; i++) {
+      s = addLibraryNote(s, {
+        id: `note-${i}`,
+        text: i === 1 ? batch[0].headword : `phrase ${i}`,
+        meaningVi: `nghĩa ${i}`,
+        lessonId: "pilot-01",
+        lessonTitle: "The Interview Detour",
+        lineId: i,
+        exampleEn: `We should use ${i === 1 ? batch[0].headword : `phrase ${i}`} in this conversation.`,
+        exampleVi: `Chúng ta nên dùng cụm ${i} trong hội thoại này.`,
+        savedDay: yesterday,
+        createdAt: i * 1000,
+      });
+    }
+    expect(pendingLibraryNotes(s, today)).toHaveLength(3);
+    const batches = pendingLibraryBatches(s, today);
+    expect(batches).toHaveLength(1);
+    expect(batches[0].noteIds).toHaveLength(3);
+    expect(dailyStats(s, today, today)).toMatchObject({
+      total: 3,
+      reviewed: 0,
+      tickets: 0,
+      required: 2,
+      meal: false,
+    });
+
+    // Convert notes to practice Words and run a 3-word (12-task) library review session
+    const noteWords = pendingLibraryNotes(s, today).map((n) =>
+      noteToWord(n, words, s.library || []),
+    );
+    expect(noteWords[0].bundledAudioId).toBe(batch[0].id);
+    expect(noteWords[0].gapTemplate).toContain("{{blank}}");
+    expect(noteWords[0].meaningDistractorsVi).toHaveLength(3);
+
+    let libSession = createSession(noteWords, "library-review", batches[0].id, today);
+    let safety = 0;
+    while (libSession.queue.length && safety++ < 20) {
+      libSession = advance(libSession, true);
+    }
+    expect(libSession.completed).toHaveLength(12);
+    const libDraft = makeSessionDraft(libSession, {
+      answer: "",
+      tokens: [],
+      feedback: null,
+      seconds: 90,
+    });
+    expect(restoreSession(libDraft, noteWords)?.words).toHaveLength(3);
+    expect(completedRecordFromDraft(libDraft)?.wordIds).toHaveLength(3);
+
+    // Commit library review -> 1/2 tickets, not fed yet
+    s = commitLibraryReview(s, {
+      id: batches[0].id,
+      day: today,
+      noteIds: batches[0].noteIds,
+      seconds: 90,
+      completedAt: `${today}T09:00:00+07:00`,
+    });
+    expect(pendingLibraryNotes(s, today)).toHaveLength(0);
+    expect(dailyStats(s, today, today)).toMatchObject({
+      total: 3,
+      reviewed: 3,
       tickets: 1,
       required: 2,
       meal: false,
     });
-    const next = commitBatch(s, r);
-    expect(next.records).toHaveLength(2);
-    s = commitBatch(s, {
-      ...source,
-      id: "new",
-      day,
-      wordIds: words.slice(10).map((w) => w.id),
+
+    // Complete 4-step Shadowing -> 2/2 tickets, meal earned, streak = 1
+    const afterShadow = commitShadowingRecord(s, {
+      id: `shadowing:${today}:lesson-02`,
+      lessonId: "lesson-02",
+      lessonTitle: "The Rain Check",
+      day: today,
+      repeats: 1,
+      seconds: 480,
+      completedAt: `${today}T09:20:00+07:00`,
+      avgDictationScore: 91,
     });
-    expect(dailyStats(s, day)).toMatchObject({
+    expect(preserveCompletedBatches(afterShadow, s)).toBe(afterShadow);
+    expect(dailyStats(afterShadow, today, today)).toMatchObject({
       tickets: 2,
+      required: 2,
       meal: true,
-      learned: 10,
+      shadowingDone: 1,
     });
+    expect(streak(afterShadow, today)).toBe(1);
+    expect(petGrowth(afterShadow, today).points).toBeGreaterThanOrEqual(23);
+
+    // Edit & delete library notes safely
+    const edited = updateLibraryNote(afterShadow, "note-2", {
+      meaningVi: "nghĩa mới",
+    });
+    expect(edited.library?.find((n) => n.id === "note-2")?.meaningVi).toBe(
+      "nghĩa mới",
+    );
+    const removed = removeLibraryNote(edited, "note-3");
+    expect(removed.library).toHaveLength(2);
   });
-  it("unlocks a true first day without generating phantom review", () => {
-    expect(pendingReview(emptyLearning(), day)).toHaveLength(0);
+  it("unlocks Shadowing immediately when there are zero pending library notes", () => {
+    const today = "2026-12-10";
+    expect(pendingLibraryNotes(emptyLearning(), today)).toHaveLength(0);
+    expect(dailyStats(emptyLearning(), today, today)).toMatchObject({
+      total: 0,
+      required: 1,
+      tickets: 0,
+      meal: false,
+    });
   });
 });
 describe("publishing validation", () => {

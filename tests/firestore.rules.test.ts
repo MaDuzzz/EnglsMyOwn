@@ -252,11 +252,82 @@ describe.skipIf(!emulator)("Firestore access boundaries", () => {
       ),
     );
     await assertFails(updateDoc(ref, { uid: "another" }));
-    await assertSucceeds(updateDoc(ref, { weekPoints: 40 }));
+    await assertSucceeds(updateDoc(ref, { weekPoints: 40, weekLessons: 2, monthLessons: 5 }));
     await assertFails(
       updateDoc(doc(owner, "rankings/approved"), { weekPoints: 1000 }),
     );
     await assertSucceeds(deleteDoc(doc(owner, "rankings/approved")));
+  });
+  it("accepts library notes, library reviews, shadowing records, and variable-size library drafts", async () => {
+    const db = env.authenticatedContext("approved").firestore();
+    const ref = doc(db, "learning/approved");
+    const own = (await getDoc(ref)).data()!;
+    const libDraft = {
+      version: 1,
+      id: "libreview:2026-12-10:0:n1",
+      attemptId: "attempt-lib-1",
+      mode: "library-review",
+      day: "2026-12-10",
+      wordIds: ["n1", "n2", "n3"],
+      queue: [],
+      completed: ["n1:0"],
+      introduced: [],
+      round: 1,
+      answer: "",
+      tokens: [],
+      feedback: null,
+      seconds: 30,
+      updatedAt: 1762516800000,
+    };
+    await assertSucceeds(
+      setDoc(ref, {
+        ...own,
+        library: [
+          {
+            id: "n1",
+            text: "detour",
+            meaningVi: "đường vòng",
+            lessonId: "pilot-01",
+            lessonTitle: "The Interview Detour",
+            lineId: 1,
+            exampleEn: "An unexpected detour.",
+            exampleVi: "Một đường vòng bất ngờ.",
+            savedDay: "2026-12-09",
+            createdAt: 1762516000000,
+          },
+        ],
+        libraryReviews: [
+          {
+            id: "libreview:2026-12-10:0:n1",
+            day: "2026-12-10",
+            noteIds: ["n1"],
+            seconds: 45,
+            completedAt: "2026-12-10T09:00:00+07:00",
+          },
+        ],
+        shadowingRecords: [
+          {
+            id: "shadowing:2026-12-10:pilot-01",
+            lessonId: "pilot-01",
+            lessonTitle: "The Interview Detour",
+            day: "2026-12-10",
+            repeats: 1,
+            seconds: 420,
+            completedAt: "2026-12-10T09:15:00+07:00",
+            avgDictationScore: 92,
+          },
+        ],
+        activeSession: libDraft,
+      }),
+    );
+    // Regular learn mode still requires exactly 10 wordIds
+    await assertFails(
+      setDoc(ref, {
+        ...own,
+        activeSession: { ...libDraft, mode: "learn" },
+      }),
+    );
+    await assertSucceeds(setDoc(ref, own));
   });
   it("accepts a completed batch with a write-only progress update", async () => {
     const db = env.authenticatedContext("approved").firestore();

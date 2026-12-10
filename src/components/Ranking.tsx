@@ -5,7 +5,7 @@ import {
   metricValue,
   rankedEntries,
   weekStart,
-  weeklyWordsOf,
+  weeklyLessonsOf,
   type RankingEntry,
   type RankingMetric,
 } from "../lib/ranking";
@@ -15,9 +15,9 @@ import { ProgressBar } from "./ui";
 const choices: { id: RankingMetric; label: string }[] = [
   { id: "points", label: "Points" },
   { id: "streak", label: "Streak" },
-  { id: "words", label: "Words" },
+  { id: "lessons", label: "Shadowing" },
 ];
-const GOAL = 50;
+const GOAL = 10;
 const portraitRows: Record<RankingEntry["appearance"], number> = {
   cat: 0,
   dog: 1,
@@ -145,14 +145,14 @@ export default function Ranking({
   const period =
     metric === "points"
       ? `THIS WEEK · ${weekLabel}`
-      : metric === "words"
+      : metric === "lessons"
         ? `THIS MONTH · ${monthLabel.toUpperCase()}`
         : "BEST STREAK · ALL TIME";
   const helper =
     metric === "points"
       ? "Weekly points · Mon–Sun"
-      : metric === "words"
-        ? `New words · ${monthLabel}`
+      : metric === "lessons"
+        ? `Shadowing lessons · ${monthLabel}`
         : "Longest goal-day streak · all time";
   const gap = allZero
     ? "A fresh start for everyone"
@@ -164,16 +164,16 @@ export default function Ranking({
         )
         ? "Tied for first place"
         : "You’re in first place!"
-      : `${difference} ${metric === "points" ? "points" : metric === "words" ? "words" : difference === 1 ? "day" : "days"} to first place`;
+      : `${difference} ${metric === "points" ? "points" : metric === "lessons" ? (difference === 1 ? "lesson" : "lessons") : difference === 1 ? "day" : "days"} to first place`;
   const together = entries.reduce(
-    (total, entry) => total + weeklyWordsOf(entry, today),
+    (total, entry) => total + weeklyLessonsOf(entry, today),
     0,
   );
   const description =
     metric === "points"
-      ? "20 points per new batch · 10 per review batch."
-      : metric === "words"
-        ? "Only completed new-word batches count."
+      ? "25 points per Shadowing lesson · 10 per Library review."
+      : metric === "lessons"
+        ? "Completed 4-step Shadowing lessons this month."
         : "Your best stays, even when your current streak ends.";
 
   return (
@@ -202,7 +202,7 @@ export default function Ranking({
         <span className="ranking-hero-icon" aria-hidden="true">
           {metric === "points" ? (
             <Trophy />
-          ) : metric === "words" ? (
+          ) : metric === "lessons" ? (
             <BookOpen />
           ) : (
             <Flame />
@@ -268,8 +268,10 @@ export default function Ranking({
                   <small>
                     {metric === "points"
                       ? "pts"
-                      : metric === "words"
-                        ? "words"
+                      : metric === "lessons"
+                        ? value === 1
+                          ? "lesson"
+                          : "lessons"
                         : value === 1
                           ? "day"
                           : "days"}
@@ -285,11 +287,11 @@ export default function Ranking({
           )}
         </div>
       </section>
-      <section className="card ranking-together" aria-label="Group word goal">
+      <section className="card ranking-together" aria-label="Group shadowing goal">
         <div>
           <h2>Together this week</h2>
           <p>
-            {together} of {GOAL} new words learned together
+            {together} of {GOAL} Shadowing lessons completed together
           </p>
         </div>
         <span aria-hidden="true" className="ranking-sparkle">
@@ -297,7 +299,7 @@ export default function Ranking({
         </span>
         <ProgressBar
           value={(together / GOAL) * 100}
-          label="Shared weekly new-word goal"
+          label="Shared weekly Shadowing lesson goal"
         />
       </section>
       <p className="ranking-note">

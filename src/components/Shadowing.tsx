@@ -1,464 +1,2317 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { collection, getDocs, query, where } from "firebase/firestore";
 import {
-  ArrowLeft, ArrowRight, Check, ChevronLeft, ChevronRight, Clock3, Eye,
-  Moon, Pause, RotateCcw, Sun, Volume2,
+  ArrowLeft,
+  ArrowRight,
+  Bookmark,
+  BookmarkPlus,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  Eye,
+  Lock,
+  Mic,
+  MicOff,
+  Moon,
+  Pause,
+  RotateCcw,
+  Sparkles,
+  Sun,
+  Ticket,
+  Trash2,
+  Volume2,
 } from "lucide-react";
 import { auth, db } from "../lib/firebase";
 import {
-  formatAudioTime, programDuration, repeatChoices,
-  shadowingPosition, validateShadowingImport,
-  type RepeatCount, type ShadowingLesson,
+  DICTATION_PASS_THRESHOLD,
+  extractSelectedPhrase,
+  formatAudioTime,
+  programDuration,
+  repeatChoices,
+  scoreDictation,
+  shadowingPosition,
+  tokenizeScriptLine,
+  validateShadowingImport,
+  type RepeatCount,
+  type ShadowingLesson,
 } from "../lib/shadowing";
-import { Button, Empty } from "./ui";
+import {
+  findCatalogMatch,
+  normalize,
+  type SavedVocabNote,
+  type ShadowingRecord,
+  type Word,
+} from "../lib/model";
+import {
+  playAnswerFeedback,
+  playCompletionFanfare,
+  prepareCompletionAudio,
+} from "../lib/feedbackAudio";
+import { Button, Empty, Modal, ProgressBar } from "./ui";
 
-type SavedPlace = { repeats: RepeatCount; time: number; updatedAt: number };
-const audioBase = import.meta.env.VITE_SHADOWING_API_BASE?.replace(/\/$/, "") || "";
+type FlowStep = 1 | 2 | 3 | 4;
 
-function savedPlace(key: string, lesson: ShadowingLesson): SavedPlace | null {
+type SavedFlow = {
+  step: FlowStep;
+  maxStep: FlowStep;
+  listensCompleted: number;
+  step3Index: number;
+  passedLines: Record<number, number>;
+  step4Repeats: RepeatCount;
+  step4Time: number;
+  seconds: number;
+  updatedAt: number;
+};
+
+type SpeechRecognitionLike = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+type SpeechRecognitionEventLike = {
+  results: ArrayLike<{
+    isFinal: boolean;
+    0: { transcript: string };
+  }>;
+};
+
+function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as Record<string, unknown>;
+  return (
+    (w.SpeechRecognition as (new () => SpeechRecognitionLike) | undefined) ||
+    (w.webkitSpeechRecognition as
+      | (new () => SpeechRecognitionLike)
+      | undefined) ||
+    null
+  );
+}
+
+const audioBase =
+  import.meta.env.VITE_SHADOWING_API_BASE?.replace(/\/$/, "") || "";
+
+function loadSavedFlow(key: string, lesson: ShadowingLesson): SavedFlow | null {
   try {
-    const value = JSON.parse(localStorage.getItem(key) || "null");
-    if (
-      repeatChoices.includes(value?.repeats) &&
-      Number.isFinite(value?.time) && value.time >= 0 &&
-      value.time < programDuration(lesson, value.repeats) - 2
-    ) return value;
-  } catch { /* Ignore an old or damaged local checkpoint. */ }
-  return null;
+    const raw = JSON.parse(localStorage.getItem(key) || "null");
+    if (!raw || typeof raw !== "object") return null;
+    const step = [1, 2, 3, 4].includes(raw.step) ? (raw.step as FlowStep) : 1;
+    const maxStep = [1, 2, 3, 4].includes(raw.maxStep)
+      ? (Math.max(step, raw.maxStep) as FlowStep)
+      : step;
+    const step4Repeats = repeatChoices.includes(raw.step4Repeats)
+      ? (raw.step4Repeats as RepeatCount)
+      : 1;
+    return {
+      step,
+      maxStep,
+      listensCompleted:
+        typeof raw.listensCompleted === "number" && raw.listensCompleted >= 0
+          ? Math.floor(raw.listensCompleted)
+          : 0,
+      step3Index:
+        typeof raw.step3Index === "number"
+          ? Math.max(0, Math.min(lesson.lines.length - 1, raw.step3Index))
+          : 0,
+      passedLines:
+        raw.passedLines && typeof raw.passedLines === "object"
+          ? raw.passedLines
+          : {},
+      step4Repeats,
+      step4Time:
+        typeof raw.step4Time === "number" && raw.step4Time >= 0
+          ? raw.step4Time
+          : lesson.warmupDuration,
+      seconds:
+        typeof raw.seconds === "number" && raw.seconds >= 0 ? raw.seconds : 0,
+      updatedAt:
+        typeof raw.updatedAt === "number" ? raw.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
 }
 
-function formatEstimate(lesson: ShadowingLesson, repeats: RepeatCount) {
-  return `About ${Math.round(programDuration(lesson, repeats) / 60)} min`;
+function formatPracticeEstimate(lesson: ShadowingLesson, repeats: RepeatCount) {
+  const practiceTotal =
+    repeats * lesson.shadowingDuration +
+    (repeats - 1) * lesson.betweenRoundsSeconds;
+  return `About ${Math.max(1, Math.round(practiceTotal / 60))} min`;
 }
 
-function RepeatOptions({ lesson, value, onChange }: {
+function RepeatOptions({
+  lesson,
+  value,
+  onChange,
+}: {
   lesson: ShadowingLesson;
   value: RepeatCount;
   onChange: (choice: RepeatCount) => void;
 }) {
-  return <div className="shadow-repeat-options" role="group" aria-label="Practice rounds">
-    {repeatChoices.map((choice) => <button
-      key={choice}
-      type="button"
-      className={value === choice ? "selected" : ""}
-      aria-pressed={value === choice}
-      onClick={() => onChange(choice)}
-    ><b>{choice}×</b><small>{formatEstimate(lesson, choice)}</small></button>)}
-  </div>;
+  return (
+    <div
+      className="shadow-repeat-options"
+      role="group"
+      aria-label="Practice rounds"
+    >
+      {repeatChoices.map((choice) => (
+        <button
+          key={choice}
+          type="button"
+          className={value === choice ? "selected" : ""}
+          aria-pressed={value === choice}
+          onClick={() => onChange(choice)}
+        >
+          <b>{choice}×</b>
+          <small>{formatPracticeEstimate(lesson, choice)}</small>
+        </button>
+      ))}
+    </div>
+  );
 }
 
 function Waveform({ active = false }: { active?: boolean }) {
-  const heights = [8, 12, 18, 27, 38, 29, 22, 42, 62, 78, 55, 39, 28, 20, 31, 46, 27, 18, 12, 8];
-  return <div className={`shadow-wave ${active ? "active" : ""}`} aria-hidden="true">
-    {heights.map((height, index) => <span key={index} style={{ height }} />)}
-  </div>;
+  const heights = [
+    8, 12, 18, 27, 38, 29, 22, 42, 62, 78, 55, 39, 28, 20, 31, 46, 27, 18, 12,
+    8,
+  ];
+  return (
+    <div
+      className={`shadow-wave ${active ? "active" : ""}`}
+      aria-hidden="true"
+    >
+      {heights.map((height, index) => (
+        <span key={index} style={{ height }} />
+      ))}
+    </div>
+  );
 }
 
 export default function Shadowing({
-  demo, uid, theme, onToggleTheme,
+  demo,
+  uid,
+  today,
+  theme,
+  onToggleTheme,
+  words,
+  library,
+  shadowingRecords,
+  pendingReviewCount,
+  onStartLibraryReview,
+  onSaveNote,
+  onRemoveNote,
+  onCompleteLesson,
+  petName,
+  dailyStatsInfo,
+  onBackToToday,
 }: {
   demo: boolean;
   uid: string;
+  today: string;
   theme: string;
   onToggleTheme: () => void;
+  words: Word[];
+  library: SavedVocabNote[];
+  shadowingRecords: ShadowingRecord[];
+  pendingReviewCount: number;
+  onStartLibraryReview: () => void;
+  onSaveNote: (note: SavedVocabNote) => Promise<void>;
+  onRemoveNote: (noteId: string) => Promise<void>;
+  onCompleteLesson: (record: ShadowingRecord) => Promise<boolean>;
+  petName: string;
+  dailyStatsInfo: { tickets: number; required: number; meal: boolean };
+  onBackToToday: () => void;
 }) {
   const [lessons, setLessons] = useState<ShadowingLesson[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [activeLesson, setActiveLesson] = useState<ShadowingLesson | null>(null);
+  const [activeLesson, setActiveLesson] = useState<ShadowingLesson | null>(
+    null,
+  );
   const [visibleLesson, setVisibleLesson] = useState(0);
-  const [places, setPlaces] = useState<Record<string, SavedPlace | null>>({});
-  const [selections, setSelections] = useState<Record<string, RepeatCount>>({});
+  const [flows, setFlows] = useState<Record<string, SavedFlow | null>>({});
   const carouselRef = useRef<HTMLDivElement>(null);
-  const keyFor = (id: string) => `engls-shadowing:v1:${uid}:${id}`;
-  const placeFor = (lesson: ShadowingLesson) =>
-    Object.prototype.hasOwnProperty.call(places, lesson.id)
-      ? places[lesson.id] : savedPlace(keyFor(lesson.id), lesson);
-  const selectionFor = (lesson: ShadowingLesson) =>
-    selections[lesson.id] || placeFor(lesson)?.repeats || 1;
+
+  const keyFor = (id: string) => `engls-shadowing-flow:v1:${uid}:${id}`;
+  const flowFor = (lesson: ShadowingLesson) =>
+    Object.prototype.hasOwnProperty.call(flows, lesson.id)
+      ? flows[lesson.id]
+      : loadSavedFlow(keyFor(lesson.id), lesson);
+
+  const completedLessonIds = useMemo(
+    () => new Set(shadowingRecords.map((r) => r.lessonId)),
+    [shadowingRecords],
+  );
+  const completedTodayIds = useMemo(
+    () =>
+      new Set(
+        shadowingRecords.filter((r) => r.day === today).map((r) => r.lessonId),
+      ),
+    [shadowingRecords, today],
+  );
+
   useEffect(() => {
     let active = true;
     setLoading(true);
-    const promise = demo && import.meta.env.DEV
-      ? fetch(`${import.meta.env.BASE_URL}design/shadowing/pilot-01-audio/cues.json`)
-          .then(async (response) => {
-            if (!response.ok) throw Error("Local Shadowing pilot cues are missing.");
+    const promise =
+      demo && import.meta.env.DEV
+        ? fetch(
+            `${import.meta.env.BASE_URL}design/shadowing/pilot-01-audio/cues.json`,
+          ).then(async (response) => {
+            if (!response.ok)
+              throw Error("Local Shadowing pilot cues are missing.");
             return [validateShadowingImport(await response.json())];
           })
-      : db
-        ? getDocs(query(collection(db, "shadowingLessons"), where("status", "==", "published")))
-            .then((snapshot) => snapshot.docs.map((item) => ({
-              ...item.data(), id: item.id,
-            } as ShadowingLesson)).sort((a, b) => a.id.localeCompare(b.id)))
-        : Promise.resolve([]);
-    void promise.then((result) => {
-      if (active) setLessons(result);
-    }).catch((error) => {
-      if (active) setLoadError((error as Error).message);
-    }).finally(() => {
-      if (active) setLoading(false);
-    });
-    return () => { active = false; };
+        : db
+          ? getDocs(
+              query(
+                collection(db, "shadowingLessons"),
+                where("status", "==", "published"),
+              ),
+            ).then((snapshot) =>
+              snapshot.docs
+                .map(
+                  (item) =>
+                    ({ ...item.data(), id: item.id }) as ShadowingLesson,
+                )
+                .sort((a, b) => a.id.localeCompare(b.id)),
+            )
+          : Promise.resolve([]);
+    void promise
+      .then((result) => {
+        if (active) setLessons(result);
+      })
+      .catch((error) => {
+        if (active) setLoadError((error as Error).message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [demo]);
+
   useLayoutEffect(() => {
     if (activeLesson || !lessons.length) return;
     const track = carouselRef.current;
     const card = track?.children[visibleLesson] as HTMLElement | undefined;
-    if (track && card) track.scrollLeft = card.offsetLeft - (track.children[0] as HTMLElement).offsetLeft;
+    if (track && card)
+      track.scrollLeft =
+        card.offsetLeft - (track.children[0] as HTMLElement).offsetLeft;
   }, [activeLesson, lessons.length]);
+
   const slideTo = (index: number) => {
     const track = carouselRef.current;
     const card = track?.children[index] as HTMLElement | undefined;
     if (!track || !card) return;
     track.scrollTo({
-      left: track.scrollLeft + card.getBoundingClientRect().left - track.getBoundingClientRect().left,
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      left:
+        track.scrollLeft +
+        card.getBoundingClientRect().left -
+        track.getBoundingClientRect().left,
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth",
     });
   };
+
   const updateVisibleLesson = () => {
     const track = carouselRef.current;
     if (!track) return;
     const left = track.getBoundingClientRect().left;
     const cards = Array.from(track.children) as HTMLElement[];
-    const nearest = cards.reduce((best, card, index) =>
-      Math.abs(card.getBoundingClientRect().left - left) <
-      Math.abs(cards[best].getBoundingClientRect().left - left) ? index : best, 0);
+    const nearest = cards.reduce(
+      (best, card, index) =>
+        Math.abs(card.getBoundingClientRect().left - left) <
+        Math.abs(cards[best].getBoundingClientRect().left - left)
+          ? index
+          : best,
+      0,
+    );
     setVisibleLesson(nearest);
   };
-  return <>
-    {!activeLesson ? <>
+
+  const lockedByReview = pendingReviewCount > 0;
+
+  if (activeLesson) {
+    return (
+      <ShadowingFlow
+        key={activeLesson.id}
+        lesson={activeLesson}
+        demo={demo}
+        today={today}
+        storageKey={keyFor(activeLesson.id)}
+        savedFlow={flowFor(activeLesson)}
+        onSavedFlow={(flow) =>
+          setFlows((current) => ({ ...current, [activeLesson.id]: flow }))
+        }
+        words={words}
+        lessonNotes={library.filter((n) => n.lessonId === activeLesson.id)}
+        onSaveNote={onSaveNote}
+        onRemoveNote={onRemoveNote}
+        onCompleteLesson={onCompleteLesson}
+        onClose={() => setActiveLesson(null)}
+        onBackToToday={() => {
+          setActiveLesson(null);
+          onBackToToday();
+        }}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        petName={petName}
+        dailyStatsInfo={dailyStatsInfo}
+      />
+    );
+  }
+
+  return (
+    <>
       <div className="page-intro shadow-intro">
-        <span className="eyebrow">LISTEN & SPEAK</span>
+        <span className="eyebrow">DAILY SPEAKING JOURNEY</span>
         <h1>Shadowing</h1>
-        <p>Hear a line. Say it back. Keep moving.</p>
+        <p>Listen deeply, understand every line, dictate, and speak smoothly.</p>
       </div>
-      {loadError && <p role="alert" className="error">{loadError}</p>}
-      {loading ? <div className="card shadow-library-card">Getting your listening space ready…</div>
-        : lessons.length ? <>
+
+      {lockedByReview && (
+        <section className="card shadow-gate-card" role="region" aria-label="Library review required">
+          <div className="shadow-gate-icon">
+            <Lock size={22} />
+          </div>
+          <div>
+            <span className="eyebrow">STEP BEFORE SHADOWING</span>
+            <h2>Review your saved Library words first</h2>
+            <p className="muted">
+              You have <b>{pendingReviewCount}</b> saved{" "}
+              {pendingReviewCount === 1 ? "word" : "words"} from earlier
+              Shadowing lessons waiting for review. Finish them to unlock
+              today’s Shadowing lesson.
+            </p>
+          </div>
+          <Button onClick={onStartLibraryReview}>
+            Start Library review <ArrowRight size={18} />
+          </Button>
+        </section>
+      )}
+
+      {loadError && (
+        <p role="alert" className="error">
+          {loadError}
+        </p>
+      )}
+
+      {loading ? (
+        <div className="card shadow-library-card">
+          Getting your listening space ready…
+        </div>
+      ) : lessons.length ? (
+        <>
           <div className="shadow-carousel">
             <div className="shadow-carousel-heading">
-              <div><span className="eyebrow">CHOOSE A STORY</span><strong>{visibleLesson + 1} / {lessons.length}</strong></div>
+              <div>
+                <span className="eyebrow">CHOOSE A LESSON</span>
+                <strong>
+                  {visibleLesson + 1} / {lessons.length}
+                </strong>
+              </div>
               <div className="shadow-carousel-actions">
-                <button type="button" aria-label="Previous lesson" disabled={visibleLesson === 0}
-                  onClick={() => slideTo(visibleLesson - 1)}><ChevronLeft size={21} /></button>
-                <button type="button" aria-label="Next lesson" disabled={visibleLesson === lessons.length - 1}
-                  onClick={() => slideTo(visibleLesson + 1)}><ChevronRight size={21} /></button>
+                <button
+                  type="button"
+                  aria-label="Previous lesson"
+                  disabled={visibleLesson === 0}
+                  onClick={() => slideTo(visibleLesson - 1)}
+                >
+                  <ChevronLeft size={21} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Next lesson"
+                  disabled={visibleLesson === lessons.length - 1}
+                  onClick={() => slideTo(visibleLesson + 1)}
+                >
+                  <ChevronRight size={21} />
+                </button>
               </div>
             </div>
-            <div className="shadow-carousel-track" ref={carouselRef} onScroll={updateVisibleLesson}
+            <div
+              className="shadow-carousel-track"
+              ref={carouselRef}
+              onScroll={updateVisibleLesson}
               onKeyDown={(event) => {
                 if (event.target !== event.currentTarget) return;
-                if (event.key === "ArrowRight") { event.preventDefault(); slideTo(Math.min(visibleLesson + 1, lessons.length - 1)); }
-                if (event.key === "ArrowLeft") { event.preventDefault(); slideTo(Math.max(visibleLesson - 1, 0)); }
+                if (event.key === "ArrowRight") {
+                  event.preventDefault();
+                  slideTo(Math.min(visibleLesson + 1, lessons.length - 1));
+                }
+                if (event.key === "ArrowLeft") {
+                  event.preventDefault();
+                  slideTo(Math.max(visibleLesson - 1, 0));
+                }
               }}
-              role="region" aria-roledescription="carousel" aria-label="Shadowing lessons" tabIndex={0}>
-          {lessons.map((lesson, index) => {
-            const saved = placeFor(lesson);
-            const selectedRepeats = selectionFor(lesson);
-            return <section className="card shadow-library-card shadow-carousel-card" key={lesson.id}
-              aria-label={`${index + 1} of ${lessons.length}: ${lesson.title}`}>
-            <Waveform />
-            <span className="pill">{lesson.level} · {lesson.lines.length} lines</span>
-            <h2>{lesson.title}</h2>
-            <p>{lesson.summary}</p>
-            <div className="shadow-phase-chips">
-              <span>1 · Listen once · {formatAudioTime(lesson.warmupDuration)}</span>
-              <span>2 · Shadow together · {formatAudioTime(lesson.shadowingDuration)}</span>
-            </div>
-            <div className="shadow-library-repeat">
-              <b>Choose your practice rounds</b>
-              <RepeatOptions lesson={lesson} value={selectedRepeats}
-                onChange={(choice) => setSelections((current) => ({ ...current, [lesson.id]: choice }))} />
-            </div>
-            {saved && selectedRepeats === saved.repeats &&
-              <p className="shadow-resume-note">Your place is saved · {formatAudioTime(saved.time)} into {saved.repeats}×</p>}
-            {saved && selectedRepeats !== saved.repeats &&
-              <p className="shadow-resume-note">This choice starts a new session from the beginning.</p>}
-            <Button onClick={() => setActiveLesson(lesson)}>
-              {saved && selectedRepeats === saved.repeats ? "Continue listening" : `Start ${selectedRepeats}× practice`}<ArrowRight size={18} />
-            </Button>
-          </section>;
-          })}
+              role="region"
+              aria-roledescription="carousel"
+              aria-label="Shadowing lessons"
+              tabIndex={0}
+            >
+              {lessons.map((lesson, index) => {
+                const saved = flowFor(lesson);
+                const doneToday = completedTodayIds.has(lesson.id);
+                const doneBefore = completedLessonIds.has(lesson.id);
+                const savedCount = library.filter(
+                  (n) => n.lessonId === lesson.id,
+                ).length;
+                return (
+                  <section
+                    className="card shadow-library-card shadow-carousel-card"
+                    key={lesson.id}
+                    aria-label={`${index + 1} of ${lessons.length}: ${lesson.title}`}
+                  >
+                    <Waveform />
+                    <div className="shadow-card-badges">
+                      <span className="pill">
+                        {lesson.level} · {lesson.lines.length} lines ·{" "}
+                        {formatAudioTime(lesson.warmupDuration)}
+                      </span>
+                      {doneToday ? (
+                        <span className="pill pill-done">
+                          <Check size={13} /> Done today
+                        </span>
+                      ) : doneBefore ? (
+                        <span className="pill">Completed before</span>
+                      ) : null}
+                    </div>
+                    <h2>{lesson.title}</h2>
+                    <p>{lesson.summary}</p>
+                    <div className="shadow-phase-chips">
+                      <span>1 · Listen 3×</span>
+                      <span>2 · Bilingual & Save</span>
+                      <span>3 · Dictation &gt;80%</span>
+                      <span>4 · Full Shadowing</span>
+                    </div>
+                    {savedCount > 0 && (
+                      <p className="small muted">
+                        <Bookmark size={14} style={{ verticalAlign: "-2px" }} />{" "}
+                        {savedCount} {savedCount === 1 ? "word" : "words"} saved
+                        in your Library
+                      </p>
+                    )}
+                    {saved && (
+                      <p className="shadow-resume-note">
+                        In progress · Step {saved.step} of 4
+                        {saved.step === 1
+                          ? ` (${saved.listensCompleted}/3 listens)`
+                          : saved.step === 3
+                            ? ` (${Object.keys(saved.passedLines).length}/${lesson.lines.length} lines passed)`
+                            : ""}
+                      </p>
+                    )}
+                    <Button
+                      disabled={lockedByReview}
+                      onClick={() => setActiveLesson(lesson)}
+                    >
+                      {lockedByReview ? (
+                        <>
+                          <Lock size={17} /> Review Library first
+                        </>
+                      ) : saved ? (
+                        <>
+                          Resume Step {saved.step} <ArrowRight size={18} />
+                        </>
+                      ) : (
+                        <>
+                          Start 4-step lesson <ArrowRight size={18} />
+                        </>
+                      )}
+                    </Button>
+                  </section>
+                );
+              })}
             </div>
           </div>
+
           <section className="card shadow-how">
-            <h2>How it works</h2>
-            <p><b>1</b> Listen to the full conversation</p>
-            <p><b>2</b> Repeat each line, then hear it again</p>
+            <h2>4-Step Daily Shadowing Flow</h2>
+            <p>
+              <b>1</b> Listen to the full audio 3 times (choose to replay once
+              more or move on)
+            </p>
+            <p>
+              <b>2</b> Read the bilingual script line by line & tap words/phrases
+              to save to your Library
+            </p>
+            <p>
+              <b>3</b> Shadow each sentence with Dictation until similarity is
+              over 80%
+            </p>
+            <p>
+              <b>4</b> Complete full-lesson Shadowing (1×, 3×, 5×, or 7×) to
+              earn today’s daily meal
+            </p>
           </section>
-          <p className="footnote">Optional practice · No tickets or streak required</p>
-        </> : <Empty title="The next story is on its way">
+        </>
+      ) : (
+        <Empty title="The next story is on its way">
           The administrator can publish a Shadowing lesson from Your studio.
-        </Empty>}
-    </> : <ShadowingPlayer
-      key={activeLesson.id}
-      lesson={activeLesson}
-      demo={demo}
-      storageKey={keyFor(activeLesson.id)}
-      saved={placeFor(activeLesson)}
-      onSaved={(place) => setPlaces((current) => ({ ...current, [activeLesson.id]: place }))}
-      initialRepeats={selectionFor(activeLesson)}
-      onRepeatsChange={(choice) => setSelections((current) => ({ ...current, [activeLesson.id]: choice }))}
-      onClose={() => setActiveLesson(null)}
-      theme={theme}
-      onToggleTheme={onToggleTheme}
-    />}
-  </>;
+        </Empty>
+      )}
+    </>
+  );
 }
 
-function ShadowingPlayer({
-  lesson, demo, storageKey, saved, onSaved, initialRepeats, onRepeatsChange,
-  onClose, theme, onToggleTheme,
+function ShadowingFlow({
+  lesson,
+  demo,
+  today,
+  storageKey,
+  savedFlow,
+  onSavedFlow,
+  words,
+  lessonNotes,
+  onSaveNote,
+  onRemoveNote,
+  onCompleteLesson,
+  onClose,
+  onBackToToday,
+  theme,
+  onToggleTheme,
+  petName,
+  dailyStatsInfo,
 }: {
   lesson: ShadowingLesson;
   demo: boolean;
+  today: string;
   storageKey: string;
-  saved: SavedPlace | null;
-  onSaved: (place: SavedPlace | null) => void;
-  initialRepeats: RepeatCount;
-  onRepeatsChange: (choice: RepeatCount) => void;
+  savedFlow: SavedFlow | null;
+  onSavedFlow: (flow: SavedFlow | null) => void;
+  words: Word[];
+  lessonNotes: SavedVocabNote[];
+  onSaveNote: (note: SavedVocabNote) => Promise<void>;
+  onRemoveNote: (noteId: string) => Promise<void>;
+  onCompleteLesson: (record: ShadowingRecord) => Promise<boolean>;
   onClose: () => void;
+  onBackToToday: () => void;
   theme: string;
   onToggleTheme: () => void;
+  petName: string;
+  dailyStatsInfo: { tickets: number; required: number; meal: boolean };
 }) {
-  const [repeats, setRepeats] = useState<RepeatCount>(initialRepeats);
-  const [started, setStarted] = useState(false);
-  const [source, setSource] = useState("");
-  const [preparing, setPreparing] = useState(false);
-  const [loadAttempt, setLoadAttempt] = useState(0);
-  const [error, setError] = useState("");
-  const [time, setTime] = useState(saved?.repeats === initialRepeats ? saved.time : 0);
-  const [playing, setPlaying] = useState(false);
-  const [ready, setReady] = useState(false);
+  const [step, setStep] = useState<FlowStep>(savedFlow?.step || 1);
+  const [maxStep, setMaxStep] = useState<FlowStep>(savedFlow?.maxStep || 1);
+  const [listensCompleted, setListensCompleted] = useState(
+    savedFlow?.listensCompleted || 0,
+  );
+  const [showStep1Prompt, setShowStep1Prompt] = useState(
+    (savedFlow?.listensCompleted || 0) >= 3 && (savedFlow?.step || 1) === 1,
+  );
+  const [step1AutoMessage, setStep1AutoMessage] = useState("");
+
+  // Step 2 selection & save note modal state
+  const [selection, setSelection] = useState<{
+    lineId: number;
+    start: number;
+    end: number;
+  } | null>(null);
+  const [noteModal, setNoteModal] = useState<{
+    existingId?: string;
+    lineId: number;
+    text: string;
+    meaningVi: string;
+    exampleEn: string;
+    exampleVi: string;
+    matchedWord?: Word;
+  } | null>(null);
+  const [savingNote, setSavingNote] = useState(false);
+  const [noteError, setNoteError] = useState("");
+  const [playingLineId, setPlayingLineId] = useState<number | null>(null);
+
+  // Step 3 dictation state
+  const [step3Index, setStep3Index] = useState(savedFlow?.step3Index || 0);
+  const [passedLines, setPassedLines] = useState<Record<number, number>>(
+    savedFlow?.passedLines || {},
+  );
+  const [spokenText, setSpokenText] = useState("");
+  const [showStep3Meaning, setShowStep3Meaning] = useState(true);
+  const [listeningMic, setListeningMic] = useState(false);
+  const [micError, setMicError] = useState("");
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const speechSupported = useMemo(
+    () => Boolean(getSpeechRecognitionCtor()),
+    [],
+  );
+  const passedSoundPlayedFor = useRef<number | null>(null);
+
+  // Step 4 full shadowing state
+  const [step4Repeats, setStep4Repeats] = useState<RepeatCount>(
+    savedFlow?.step4Repeats || 1,
+  );
+  const [step4Started, setStep4Started] = useState(false);
+  const [step4Time, setStep4Time] = useState(
+    savedFlow?.step4Time ?? lesson.warmupDuration,
+  );
+  const [step4Meaning, setStep4Meaning] = useState(false);
   const [complete, setComplete] = useState(false);
-  const [meaning, setMeaning] = useState(false);
+  const [savingCompletion, setSavingCompletion] = useState(false);
+  const [completionSaved, setCompletionSaved] = useState(false);
+  const [earnedMeal, setEarnedMeal] = useState(false);
+  const [completionError, setCompletionError] = useState("");
+  const completionRecordRef = useRef<ShadowingRecord | null>(null);
+
+  // Shared audio state
+  const activeRepeats: RepeatCount = step === 4 ? step4Repeats : 1;
+  const [urlCache, setUrlCache] = useState<Partial<Record<RepeatCount, string>>>(
+    {},
+  );
+  const [preparing, setPreparing] = useState(false);
+  const [audioError, setAudioError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [ready, setReady] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [audioTime, setAudioTime] = useState(0);
+
   const audioRef = useRef<HTMLAudioElement>(null);
-  const savedSecond = useRef(-1);
+  const segmentEndRef = useRef<number | null>(null);
+  const segmentModeRef = useRef<
+    "step1" | "step2-line" | "step3-line" | "step4" | null
+  >(null);
+  const listensCompletedRef = useRef(listensCompleted);
+  listensCompletedRef.current = listensCompleted;
+  const stepRef = useRef(step);
+  stepRef.current = step;
   const transcriptRef = useRef<HTMLDivElement>(null);
-  const retryTime = useRef<number | null>(null);
-  const initialTime = saved?.repeats === repeats ? saved.time : 0;
-  const position = shadowingPosition(lesson, time, repeats);
-  const activeLine = lesson.lines[position.line - 1];
-  const totalDuration = programDuration(lesson, repeats);
+  const secondsRef = useRef(savedFlow?.seconds || 0);
+  const lastActivityRef = useRef(Date.now());
+
+  const currentSource = urlCache[activeRepeats] || "";
+  const totalStep4Duration = programDuration(lesson, step4Repeats);
+  const step4Position = shadowingPosition(lesson, step4Time, step4Repeats);
+  const step4ActiveLine = lesson.lines[step4Position.line - 1];
+
+  const currentStep3Line = lesson.lines[step3Index] || lesson.lines[0];
+  const dictationResult = useMemo(
+    () => scoreDictation(currentStep3Line.text, spokenText),
+    [currentStep3Line.text, spokenText],
+  );
+  const currentLineBestScore = Math.max(
+    passedLines[currentStep3Line.id] || 0,
+    dictationResult.passed ? dictationResult.score : 0,
+  );
+  const currentLinePassed = currentLineBestScore > DICTATION_PASS_THRESHOLD;
+  const passedCount = Object.keys(passedLines).length;
+
+  // Track active study seconds across the 4-step journey
+  useEffect(() => {
+    const touch = () => {
+      lastActivityRef.current = Date.now();
+    };
+    const interval = setInterval(() => {
+      if (
+        !document.hidden &&
+        !complete &&
+        Date.now() - lastActivityRef.current < 90000
+      ) {
+        secondsRef.current++;
+      }
+    }, 1000);
+    window.addEventListener("pointerdown", touch);
+    window.addEventListener("keydown", touch);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("pointerdown", touch);
+      window.removeEventListener("keydown", touch);
+    };
+  }, [complete]);
+
+  // Persist flow checkpoint
+  function persistFlow(overrides?: Partial<SavedFlow>) {
+    if (complete) return;
+    const next: SavedFlow = {
+      step,
+      maxStep,
+      listensCompleted,
+      step3Index,
+      passedLines,
+      step4Repeats,
+      step4Time,
+      seconds: secondsRef.current,
+      updatedAt: Date.now(),
+      ...overrides,
+    };
+    localStorage.setItem(storageKey, JSON.stringify(next));
+    onSavedFlow(next);
+  }
 
   useEffect(() => {
+    persistFlow();
+  }, [step, maxStep, listensCompleted, step3Index, passedLines, step4Repeats]);
+
+  // Fetch signed R2 audio URL for activeRepeats (cached per repeat count)
+  useEffect(() => {
+    if (urlCache[activeRepeats]) {
+      setAudioError("");
+      setPreparing(false);
+      return;
+    }
     let active = true;
-    setSource("");
     setReady(false);
-    setError("");
+    setAudioError("");
     setPreparing(true);
     if (demo && import.meta.env.DEV) {
-      setSource(`${import.meta.env.BASE_URL}design/shadowing/${lesson.id}-audio/program-${repeats}x.m4a`);
+      const localUrl = `${import.meta.env.BASE_URL}design/shadowing/${lesson.id}-audio/program-${activeRepeats}x.m4a`;
+      setUrlCache((prev) => ({ ...prev, [activeRepeats]: localUrl }));
       setPreparing(false);
-      return () => { active = false; };
+      return () => {
+        active = false;
+      };
     }
     if (!audioBase || !auth?.currentUser) {
-      setError("The audio service is not connected yet.");
+      setAudioError("The audio service is not connected yet.");
       setPreparing(false);
-      return () => { active = false; };
+      return () => {
+        active = false;
+      };
     }
-    void auth.currentUser.getIdToken().then((token) => fetch(`${audioBase}/v1/tickets`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ lessonId: lesson.id, repeats }),
-    })).then(async (response) => {
-      const body = await response.json();
-      if (!response.ok) throw Error(body.error || "Could not prepare the audio.");
-      if (active) setSource(body.url);
-    }).catch((cause) => {
-      if (active) setError((cause as Error).message);
-    }).finally(() => {
-      if (active) setPreparing(false);
+    void auth.currentUser
+      .getIdToken()
+      .then((token) =>
+        fetch(`${audioBase}/v1/tickets`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            lessonId: lesson.id,
+            repeats: activeRepeats,
+          }),
+        }),
+      )
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok)
+          throw Error(body.error || "Could not prepare the audio.");
+        if (active) {
+          setUrlCache((prev) => ({ ...prev, [activeRepeats]: body.url }));
+        }
+      })
+      .catch((cause) => {
+        if (active) setAudioError((cause as Error).message);
+      })
+      .finally(() => {
+        if (active) setPreparing(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [demo, lesson.id, activeRepeats, loadAttempt, urlCache]);
+
+  // Record passed line score in Step 3 when crossing > 80%
+  useEffect(() => {
+    if (step !== 3 || !dictationResult.passed) return;
+    const lineId = currentStep3Line.id;
+    setPassedLines((prev) => {
+      const existing = prev[lineId] || 0;
+      if (existing >= dictationResult.score) return prev;
+      return { ...prev, [lineId]: dictationResult.score };
     });
-    return () => { active = false; };
-  }, [demo, lesson.id, repeats, loadAttempt]);
+    if (passedSoundPlayedFor.current !== lineId) {
+      passedSoundPlayedFor.current = lineId;
+      playAnswerFeedback(true);
+    }
+  }, [step, dictationResult.passed, dictationResult.score, currentStep3Line.id]);
+
+  // Stop mic when changing step or line or unmounting
+  function stopMic() {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        /* ignore */
+      }
+      recognitionRef.current = null;
+    }
+    setListeningMic(false);
+  }
 
   useEffect(() => {
+    return () => {
+      stopMic();
+      audioRef.current?.pause();
+    };
+  }, []);
+
+  // Auto-scroll Step 4 transcript
+  useEffect(() => {
+    if (step !== 4) return;
     const list = transcriptRef.current;
-    const item = list?.querySelector<HTMLElement>(`[data-line="${position.line}"]`);
+    const item = list?.querySelector<HTMLElement>(
+      `[data-line="${step4Position.line}"]`,
+    );
     if (list && item) {
-      const target = item.offsetTop - list.offsetTop - list.clientHeight / 2 + item.clientHeight / 2;
+      const target =
+        item.offsetTop -
+        list.offsetTop -
+        list.clientHeight / 2 +
+        item.clientHeight / 2;
       list.scrollTo({ top: target, behavior: "smooth" });
     }
-    setMeaning(false);
-  }, [position.line]);
+    setStep4Meaning(false);
+  }, [step, step4Position.line]);
 
-  function checkpoint(current: number) {
-    if (!started || complete) return;
-    const second = Math.floor(current);
-    if (second === savedSecond.current) return;
-    savedSecond.current = second;
-    const place = { repeats, time: current, updatedAt: Date.now() };
-    localStorage.setItem(storageKey, JSON.stringify(place));
-    onSaved(place);
-  }
-  function onMetadata() {
-    const audio = audioRef.current;
-    if (!audio) return;
-    const resumeAt = retryTime.current ?? (!started ? initialTime : 0);
-    if (resumeAt > 0) audio.currentTime = resumeAt;
-    retryTime.current = null;
-    setTime(audio.currentTime);
-    setReady(true);
-  }
-  async function togglePlayback() {
-    const audio = audioRef.current;
-    if (!audio || !ready) return;
-    setError("");
-    try {
-      if (audio.paused) {
-        await audio.play();
-        setStarted(true);
-      } else audio.pause();
-    } catch {
-      setError("Playback could not start. Check your connection and try again.");
+  // Tight polling when playing a clipped segment (Steps 1, 2, 3) for accurate stop
+  useEffect(() => {
+    if (!playing || segmentEndRef.current === null) return;
+    const timer = setInterval(() => {
+      const audio = audioRef.current;
+      const end = segmentEndRef.current;
+      if (!audio || end === null) return;
+      if (audio.currentTime >= end - 0.04) {
+        handleSegmentFinished(audio);
+      }
+    }, 80);
+    return () => clearInterval(timer);
+  }, [playing, step]);
+
+  function handleSegmentFinished(audio: HTMLAudioElement) {
+    const mode = segmentModeRef.current;
+    segmentEndRef.current = null;
+    segmentModeRef.current = null;
+    audio.pause();
+    setPlaying(false);
+    setPlayingLineId(null);
+
+    if (mode === "step1") {
+      const nextCount = listensCompletedRef.current + 1;
+      setListensCompleted(nextCount);
+      setAudioTime(lesson.warmupDuration);
+      if (nextCount < 3) {
+        // Automatically start the next listen up to 3
+        setStep1AutoMessage(`Starting listen ${nextCount + 1} of 3…`);
+        setTimeout(() => {
+          if (stepRef.current !== 1) return;
+          void startStep1Listen(true);
+        }, 700);
+      } else {
+        setStep1AutoMessage("");
+        setShowStep1Prompt(true);
+        setMaxStep((prev) => (prev < 2 ? 2 : prev));
+      }
     }
   }
-  function seek(delta: number) {
+
+  async function playClip(
+    start: number,
+    end: number,
+    mode: "step1" | "step2-line" | "step3-line",
+    lineId?: number,
+  ) {
+    stopMic();
     const audio = audioRef.current;
-    if (!audio) return;
-    audio.currentTime = Math.max(0, Math.min(audio.duration || totalDuration, audio.currentTime + delta));
-    setTime(audio.currentTime);
-    checkpoint(audio.currentTime);
-  }
-  function close() {
-    audioRef.current?.pause();
-    checkpoint(audioRef.current?.currentTime || time);
-    onClose();
-  }
-  function restart() {
-    localStorage.removeItem(storageKey);
-    onSaved(null);
-    setComplete(false);
-    setStarted(false);
-    setTime(0);
-    if (audioRef.current) audioRef.current.currentTime = 0;
-  }
-  function changeRepeats(choice: RepeatCount) {
-    if (choice === repeats) return;
-    audioRef.current?.pause();
-    setStarted(false);
-    setPlaying(false);
-    setComplete(false);
-    setRepeats(choice);
-    onRepeatsChange(choice);
-    setTime(saved?.repeats === choice ? saved.time : 0);
-    savedSecond.current = -1;
-    retryTime.current = null;
+    if (!audio || !ready) return;
+    setAudioError("");
+    segmentEndRef.current = end;
+    segmentModeRef.current = mode;
+    setPlayingLineId(lineId ?? null);
+    audio.currentTime = Math.max(0, start);
+    setAudioTime(start);
+    try {
+      await audio.play();
+      setPlaying(true);
+    } catch {
+      segmentEndRef.current = null;
+      segmentModeRef.current = null;
+      setPlayingLineId(null);
+      setPlaying(false);
+      setAudioError("Tap Play to start audio.");
+    }
   }
 
-  return <div className="shadow-player">
-    <header className="shadow-player-header">
-      <button className="icon-btn" aria-label="Back to Shadowing" onClick={close}><ArrowLeft /></button>
-      <b>Listen & speak</b>
-      <button className="icon-btn" aria-label="Change theme" onClick={onToggleTheme}>
-        {theme === "light" ? <Moon /> : <Sun />}
-      </button>
-    </header>
-    <audio
-      ref={audioRef}
-      src={source || undefined}
-      preload="metadata"
-      onLoadedMetadata={onMetadata}
-      onTimeUpdate={(event) => {
-        const current = event.currentTarget.currentTime;
-        setTime(current);
-        checkpoint(current);
-      }}
-      onPlay={() => setPlaying(true)}
-      onPause={() => setPlaying(false)}
-      onEnded={() => {
+  async function startStep1Listen(fromBeginning = false) {
+    setShowStep1Prompt(false);
+    setStep1AutoMessage("");
+    const audio = audioRef.current;
+    if (!audio || !ready) return;
+    const startAt =
+      fromBeginning ||
+      audioTime >= lesson.warmupDuration - 0.25 ||
+      audioTime < 0
+        ? 0
+        : audioTime;
+    await playClip(startAt, lesson.warmupDuration, "step1");
+  }
+
+  function toggleStep1Playback() {
+    const audio = audioRef.current;
+    if (!audio || !ready) return;
+    if (playing && segmentModeRef.current === "step1") {
+      audio.pause();
+      setPlaying(false);
+      return;
+    }
+    void startStep1Listen(false);
+  }
+
+  function seekStep1(delta: number) {
+    const audio = audioRef.current;
+    if (!audio || !ready) return;
+    const next = Math.max(
+      0,
+      Math.min(lesson.warmupDuration - 0.5, audioTime + delta),
+    );
+    audio.currentTime = next;
+    setAudioTime(next);
+  }
+
+  function switchStep(target: FlowStep) {
+    if (target > maxStep) return;
+    stopMic();
+    audioRef.current?.pause();
+    segmentEndRef.current = null;
+    segmentModeRef.current = null;
+    setPlaying(false);
+    setPlayingLineId(null);
+    setSelection(null);
+    setStep(target);
+    if (target === 4) {
+      prepareCompletionAudio();
+      if (audioRef.current && ready && step4Repeats === 1) {
+        const startAt =
+          step4Time >= lesson.warmupDuration && step4Time < totalStep4Duration - 2
+            ? step4Time
+            : lesson.warmupDuration;
+        audioRef.current.currentTime = startAt;
+        setStep4Time(startAt);
+      }
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function unlockAndGo(target: FlowStep) {
+    setMaxStep((prev) => (prev < target ? target : prev));
+    stopMic();
+    audioRef.current?.pause();
+    segmentEndRef.current = null;
+    segmentModeRef.current = null;
+    setPlaying(false);
+    setPlayingLineId(null);
+    setSelection(null);
+    setStep(target);
+    if (target === 4) {
+      prepareCompletionAudio();
+      setStep4Time(lesson.warmupDuration);
+      setStep4Started(false);
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // Step 2: tap word or phrase
+  function handleTokenTap(lineId: number, tokenIndex: number) {
+    setSelection((current) => {
+      if (!current || current.lineId !== lineId) {
+        return { lineId, start: tokenIndex, end: tokenIndex };
+      }
+      if (current.start === tokenIndex && current.end === tokenIndex) {
+        return null;
+      }
+      return {
+        lineId,
+        start: Math.min(current.start, tokenIndex),
+        end: Math.max(current.end, tokenIndex),
+      };
+    });
+  }
+
+  function openSaveModalForSelection() {
+    if (!selection) return;
+    const line = lesson.lines.find((l) => l.id === selection.lineId);
+    if (!line) return;
+    const tokens = tokenizeScriptLine(line.text);
+    const phrase = extractSelectedPhrase(tokens, selection.start, selection.end);
+    if (!phrase) return;
+    const existing = lessonNotes.find(
+      (n) =>
+        n.lineId === line.id && normalize(n.text) === normalize(phrase),
+    );
+    const matched = findCatalogMatch(phrase, words);
+    setNoteError("");
+    setNoteModal({
+      existingId: existing?.id,
+      lineId: line.id,
+      text: existing?.text || phrase,
+      meaningVi: existing?.meaningVi || matched?.meaningVi || "",
+      exampleEn: line.text,
+      exampleVi: line.translation,
+      matchedWord: matched,
+    });
+  }
+
+  async function submitNote() {
+    if (!noteModal) return;
+    const cleanText = noteModal.text.trim();
+    const cleanMeaning = noteModal.meaningVi.trim();
+    if (!cleanText) {
+      setNoteError("Please enter the English word or phrase.");
+      return;
+    }
+    if (!cleanMeaning) {
+      setNoteError(
+        "Please enter a short Vietnamese meaning so tomorrow’s review can quiz you.",
+      );
+      return;
+    }
+    setSavingNote(true);
+    setNoteError("");
+    try {
+      const matched = noteModal.matchedWord || findCatalogMatch(cleanText, words);
+      const note: SavedVocabNote = {
+        id: noteModal.existingId || `note:${lesson.id}:${noteModal.lineId}:${crypto.randomUUID().slice(0, 8)}`,
+        text: cleanText,
+        meaningVi: cleanMeaning,
+        lessonId: lesson.id,
+        lessonTitle: lesson.title,
+        lineId: noteModal.lineId,
+        exampleEn: noteModal.exampleEn,
+        exampleVi: noteModal.exampleVi,
+        savedDay: today,
+        ...(matched
+          ? {
+              catalogWordId: matched.id,
+              ipaUS: matched.ipaUS,
+              ipaUK: matched.ipaUK,
+              partOfSpeech: matched.partOfSpeech,
+            }
+          : { partOfSpeech: cleanText.includes(" ") ? "phrase" : "word" }),
+        createdAt: Date.now(),
+      };
+      await onSaveNote(note);
+      setNoteModal(null);
+      setSelection(null);
+    } catch (e) {
+      setNoteError((e as Error).message || "Could not save word.");
+    } finally {
+      setSavingNote(false);
+    }
+  }
+
+  // Step 3: Dictation controls
+  function toggleMic() {
+    if (listeningMic) {
+      stopMic();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setMicError(
+        "In-app mic is not supported in this browser. Tap the text box and use your keyboard Dictation (🎙).",
+      );
+      return;
+    }
+    audioRef.current?.pause();
+    segmentEndRef.current = null;
+    setPlaying(false);
+    setPlayingLineId(null);
+    setMicError("");
+    try {
+      const recognition = new Ctor();
+      recognition.lang = "en-US";
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.onresult = (event) => {
+        let combined = "";
+        for (let i = 0; i < event.results.length; i++) {
+          combined += event.results[i][0].transcript;
+        }
+        setSpokenText(combined.trim());
+      };
+      recognition.onerror = (event) => {
+        setListeningMic(false);
+        recognitionRef.current = null;
+        if (event.error === "not-allowed") {
+          setMicError(
+            "Microphone permission was denied. You can allow mic access or use your keyboard Dictation (🎙) inside the text box.",
+          );
+        } else if (event.error !== "aborted" && event.error !== "no-speech") {
+          setMicError(
+            "Dictation paused. Try again or use your keyboard Dictation (🎙).",
+          );
+        }
+      };
+      recognition.onend = () => {
+        setListeningMic(false);
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = recognition;
+      recognition.start();
+      setListeningMic(true);
+    } catch {
+      setListeningMic(false);
+      setMicError(
+        "Could not start in-app mic. Tap the text box to use your keyboard Dictation (🎙).",
+      );
+    }
+  }
+
+  function goToStep3Line(nextIndex: number) {
+    stopMic();
+    audioRef.current?.pause();
+    segmentEndRef.current = null;
+    setPlaying(false);
+    setPlayingLineId(null);
+    setMicError("");
+    setSpokenText("");
+    passedSoundPlayedFor.current = null;
+    setStep3Index(Math.max(0, Math.min(lesson.lines.length - 1, nextIndex)));
+  }
+
+  // Step 4: Full Shadowing playback & completion
+  async function toggleStep4Playback() {
+    const audio = audioRef.current;
+    if (!audio || !ready) return;
+    setAudioError("");
+    segmentEndRef.current = null;
+    segmentModeRef.current = "step4";
+    try {
+      if (audio.paused) {
+        if (!step4Started && audio.currentTime < lesson.warmupDuration - 1) {
+          audio.currentTime = step4Time;
+        }
+        await audio.play();
+        setStep4Started(true);
+        setPlaying(true);
+      } else {
+        audio.pause();
         setPlaying(false);
-        setComplete(true);
-        localStorage.removeItem(storageKey);
-        onSaved(null);
-      }}
-      onError={() => {
-        if (source) setError("Audio could not load. Check your connection and try again.");
-      }}
-    />
-    {complete ? <main className="shadow-complete">
-      <div className="shadow-complete-icon"><Check size={46} /></div>
-      <span className="eyebrow">ONE LITTLE STEP, EVERY DAY</span>
-      <h1>You gave every line a voice.</h1>
-      <p>{repeats} full {repeats === 1 ? "round" : "rounds"} of shadowing complete.</p>
-      <Button onClick={restart}><RotateCcw size={18} /> Practice again</Button>
-      <Button secondary onClick={close}>Back to Shadowing</Button>
-    </main> : <main className="shadow-player-main">
-      <div className="shadow-player-heading">
-        <h1>{lesson.title}</h1>
-        <p>{lesson.level} · {lesson.lines.length} lines · {formatAudioTime(totalDuration)}</p>
-      </div>
-      <section className={`card shadow-setup ${started ? "shadow-setup-compact" : ""}`}>
-        <h2>Practice rounds</h2>
-        {!started && <p className="muted">Listen to the whole story once, then shadow every line. Practice repeats automatically.</p>}
-        <RepeatOptions lesson={lesson} value={repeats} onChange={changeRepeats} />
-        {started && <p className="muted">Changing rounds stops this session and starts the new length from the beginning.</p>}
-        {!started && initialTime > 0 && <p className="shadow-resume-note">Continue from {formatAudioTime(initialTime)}, or choose another length to start over.</p>}
-      </section>
-      <div className="shadow-phase-switch" aria-label="Listening phase">
-        <span className={position.phase === "warmup" ? "selected" : ""}>1 · Listen once</span>
-        <span className={position.phase === "practice" ? "selected" : ""}>2 · Shadow together</span>
-      </div>
-      <section className="card shadow-audio-card">
-        <div className="shadow-audio-track">
-          <Waveform active={playing} />
-          <div className="shadow-time-row">
-            <span>{formatAudioTime(time)}</span>
-            <input type="range" min={0} max={totalDuration} value={Math.min(time, totalDuration)} step={0.1}
-              aria-label="Audio position" onChange={(event) => {
-                const audio = audioRef.current;
-                if (!audio) return;
-                audio.currentTime = Number(event.target.value);
-                setTime(audio.currentTime);
-                checkpoint(audio.currentTime);
-              }} />
-            <span>{formatAudioTime(totalDuration)}</span>
-          </div>
-        </div>
-      </section>
-      {error && <div className="shadow-retry" role="alert">
-        <p className="error">{error}</p>
-        <button onClick={() => {
-          retryTime.current = audioRef.current?.currentTime || time;
-          setLoadAttempt((value) => value + 1);
-        }}>Try audio again</button>
-      </div>}
-      {preparing && <p className="small muted">Preparing your private audio…</p>}
-      {position.phase === "practice" && <p className="shadow-round"><Clock3 size={15} /> Round {position.round} of {repeats}</p>}
-      <section className="card shadow-line-card">
-        <div className="shadow-line-top">
-          <span>{activeLine.speaker.toUpperCase()} · LINE {position.line} OF {lesson.lines.length}</span>
-          <button className="text-button" onClick={() => setMeaning((value) => !value)} aria-pressed={meaning}>
-            <Eye size={17} /> {meaning ? "Hide meaning" : "Show meaning"}
+      }
+    } catch {
+      setAudioError(
+        "Playback could not start. Check your connection and try again.",
+      );
+    }
+  }
+
+  function seekStep4(delta: number) {
+    const audio = audioRef.current;
+    if (!audio || !ready) return;
+    const next = Math.max(
+      0,
+      Math.min(audio.duration || totalStep4Duration, audio.currentTime + delta),
+    );
+    audio.currentTime = next;
+    setStep4Time(next);
+    persistFlow({ step4Time: next });
+  }
+
+  function changeStep4Repeats(choice: RepeatCount) {
+    if (choice === step4Repeats) return;
+    audioRef.current?.pause();
+    segmentEndRef.current = null;
+    setPlaying(false);
+    setStep4Started(false);
+    setStep4Repeats(choice);
+    setStep4Time(lesson.warmupDuration);
+  }
+
+  async function finishLesson() {
+    if (savingCompletion || completionSaved) return;
+    setSavingCompletion(true);
+    setCompletionError("");
+    const scores = Object.values(passedLines);
+    const avgScore = scores.length
+      ? Math.round(scores.reduce((sum, s) => sum + s, 0) / scores.length)
+      : undefined;
+    const record: ShadowingRecord =
+      completionRecordRef.current || {
+        id: `shadowing:${today}:${lesson.id}:${crypto.randomUUID().slice(0, 8)}`,
+        lessonId: lesson.id,
+        lessonTitle: lesson.title,
+        day: today,
+        repeats: step4Repeats,
+        seconds: secondsRef.current,
+        completedAt: new Date().toISOString(),
+        ...(avgScore !== undefined ? { avgDictationScore: avgScore } : {}),
+        savedNoteCount: lessonNotes.length,
+      };
+    completionRecordRef.current = record;
+    try {
+      const fed = await onCompleteLesson(record);
+      setEarnedMeal(fed);
+      setCompletionSaved(true);
+      localStorage.removeItem(storageKey);
+      onSavedFlow(null);
+      playCompletionFanfare();
+    } catch (e) {
+      setCompletionError(
+        (e as Error).message || "Could not save your completed lesson.",
+      );
+    } finally {
+      setSavingCompletion(false);
+    }
+  }
+
+  function handleAudioMetadata() {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (step === 4) {
+      const startAt =
+        step4Time >= 0 && step4Time < totalStep4Duration - 2
+          ? step4Time
+          : lesson.warmupDuration;
+      audio.currentTime = startAt;
+      setStep4Time(startAt);
+    } else {
+      audio.currentTime = 0;
+      setAudioTime(0);
+    }
+    setReady(true);
+  }
+
+  function handleClose() {
+    stopMic();
+    audioRef.current?.pause();
+    persistFlow();
+    onClose();
+  }
+
+  const stepsMeta: { num: FlowStep; label: string }[] = [
+    { num: 1, label: "Listen 3×" },
+    { num: 2, label: "Script" },
+    { num: 3, label: "Dictate" },
+    { num: 4, label: "Shadow" },
+  ];
+
+  return (
+    <div className="shadow-player">
+      <header className="shadow-player-header">
+        <button
+          className="icon-btn"
+          aria-label="Back to Shadowing"
+          onClick={handleClose}
+        >
+          <ArrowLeft />
+        </button>
+        <b>{lesson.title}</b>
+        <button
+          className="icon-btn"
+          aria-label="Change theme"
+          onClick={onToggleTheme}
+        >
+          {theme === "light" ? <Moon /> : <Sun />}
+        </button>
+      </header>
+
+      <audio
+        ref={audioRef}
+        src={currentSource || undefined}
+        preload="metadata"
+        onLoadedMetadata={handleAudioMetadata}
+        onTimeUpdate={(event) => {
+          const audio = event.currentTarget;
+          const current = audio.currentTime;
+          if (step === 4) {
+            setStep4Time(current);
+          } else {
+            setAudioTime(current);
+          }
+          if (
+            segmentEndRef.current !== null &&
+            current >= segmentEndRef.current - 0.04
+          ) {
+            handleSegmentFinished(audio);
+          }
+        }}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => {
+          setPlaying(false);
+          if (step === 4 && !complete) {
+            setComplete(true);
+            void finishLesson();
+          } else if (segmentModeRef.current === "step1" && audioRef.current) {
+            handleSegmentFinished(audioRef.current);
+          }
+        }}
+        onError={() => {
+          if (currentSource)
+            setAudioError(
+              "Audio could not load. Check your connection and try again.",
+            );
+        }}
+      />
+
+      {!complete && (
+        <nav className="shadow-stepper" aria-label="Shadowing steps">
+          {stepsMeta.map((item) => {
+            const unlocked = item.num <= maxStep;
+            const done = item.num < step || (item.num === 1 && listensCompleted >= 3) || (item.num === 3 && passedCount === lesson.lines.length);
+            return (
+              <button
+                key={item.num}
+                type="button"
+                className={
+                  "shadow-step-pill" +
+                  (step === item.num ? " is-current" : "") +
+                  (done && step !== item.num ? " is-done" : "")
+                }
+                disabled={!unlocked}
+                onClick={() => switchStep(item.num)}
+              >
+                <span>{done && step !== item.num ? <Check size={13} /> : item.num}</span>
+                <b>{item.label}</b>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
+      {audioError && !complete && (
+        <div className="shadow-retry" role="alert">
+          <p className="error">{audioError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setUrlCache((prev) => {
+                const copy = { ...prev };
+                delete copy[activeRepeats];
+                return copy;
+              });
+              setLoadAttempt((value) => value + 1);
+            }}
+          >
+            Try audio again
           </button>
         </div>
-        <h2>{activeLine.text}</h2>
-        {meaning && <p className="shadow-translation">{activeLine.translation}</p>}
-        {position.phase === "practice" && <div className="shadow-stages">
-          {["0.75× Listen", "Your turn", "1× Replay", "Next line"].map((stage) =>
-            <span key={stage} className={position.stage === stage ? "active" : ""}>
-              {stage === "Your turn" && position.stage === stage ? `${Math.ceil(position.remaining)}s · ` : ""}{stage}
-            </span>)}
-        </div>}
-      </section>
-      <section className="card shadow-transcript">
-        <h2>Transcript</h2>
-        <div ref={transcriptRef} className="shadow-transcript-list">
-          {lesson.lines.map((line) => <div key={line.id} data-line={line.id} className={line.id === position.line ? "active" : ""}>
-            <span>{line.id}</span><b>{line.speaker}</b><p>{line.text}</p>
-          </div>)}
-        </div>
-      </section>
-      <div className="shadow-controls">
-        <button onClick={() => seek(-10)} aria-label="Back ten seconds">−10s</button>
-        <button className="primary" onClick={() => void togglePlayback()} disabled={!ready}>
-          {playing ? <Pause size={18} fill="currentColor" /> : <Volume2 size={18} />}
-          {playing ? "Pause" : started ? "Continue" : "Start listening"}
-        </button>
-        <button onClick={() => seek(10)} aria-label="Forward ten seconds">+10s</button>
-      </div>
-      <p className="shadow-safety">Set your rounds before you travel. Keep your phone away while moving.</p>
-    </main>}
-  </div>;
+      )}
+
+      {complete ? (
+        <main className="shadow-complete">
+          <div className="shadow-complete-icon">
+            <Check size={46} />
+          </div>
+          <span className="eyebrow">DAILY SHADOWING COMPLETE</span>
+          <h1>
+            {earnedMeal
+              ? `A happy tummy for ${petName}!`
+              : "You gave every line a voice."}
+          </h1>
+          <p>
+            Completed all 4 steps of <b>{lesson.title}</b> ({step4Repeats}×
+            full shadowing).
+          </p>
+          <div className="card shadow-complete-summary">
+            <div className="shadow-complete-stats">
+              <div>
+                <small>Dictation avg</small>
+                <strong>
+                  {Object.values(passedLines).length
+                    ? `${Math.round(
+                        Object.values(passedLines).reduce((a, b) => a + b, 0) /
+                          Object.values(passedLines).length,
+                      )}%`
+                    : "—"}
+                </strong>
+              </div>
+              <div>
+                <small>Words saved</small>
+                <strong>{lessonNotes.length}</strong>
+              </div>
+              <div>
+                <small>Daily tickets</small>
+                <strong>
+                  <Ticket size={15} style={{ verticalAlign: "-2px" }} />{" "}
+                  {Math.min(dailyStatsInfo.tickets, dailyStatsInfo.required)} /{" "}
+                  {dailyStatsInfo.required}
+                </strong>
+              </div>
+            </div>
+            {completionSaved && earnedMeal && (
+              <p className="small muted">
+                Daily goal achieved! {petName} was fed automatically and your
+                streak grew.
+              </p>
+            )}
+            {lessonNotes.length > 0 && (
+              <p className="small muted">
+                Your {lessonNotes.length} saved{" "}
+                {lessonNotes.length === 1 ? "word" : "words"} will appear in
+                tomorrow’s Library review.
+              </p>
+            )}
+            {!completionSaved && !completionError && (
+              <p className="small muted">Saving your progress…</p>
+            )}
+            {completionError && (
+              <p className="error" role="alert">
+                {completionError}
+              </p>
+            )}
+          </div>
+          {!completionSaved && completionError ? (
+            <Button
+              disabled={savingCompletion}
+              onClick={() => void finishLesson()}
+            >
+              {savingCompletion ? "Saving…" : "Retry saving"}
+            </Button>
+          ) : (
+            <>
+              <Button onClick={onBackToToday}>
+                Back to Today <ArrowRight size={18} />
+              </Button>
+              <Button secondary onClick={handleClose}>
+                Back to Shadowing list
+              </Button>
+            </>
+          )}
+        </main>
+      ) : step === 1 ? (
+        /* ==================== STEP 1: LISTEN 3 TIMES ==================== */
+        <main className="shadow-player-main">
+          <div className="shadow-player-heading">
+            <span className="eyebrow">STEP 1 OF 4 · DEEP LISTENING</span>
+            <h1>Listen to the full story 3 times</h1>
+            <p>
+              {lesson.level} · {lesson.lines.length} lines ·{" "}
+              {formatAudioTime(lesson.warmupDuration)} per listen
+            </p>
+          </div>
+
+          <section className="card shadow-step1-card">
+            <div className="shadow-listen-counter" aria-label="Listen count">
+              {[1, 2, 3].map((n) => (
+                <div
+                  key={n}
+                  className={
+                    "shadow-listen-dot" +
+                    (listensCompleted >= n
+                      ? " is-done"
+                      : listensCompleted + 1 === n && playing
+                        ? " is-active"
+                        : "")
+                  }
+                >
+                  {listensCompleted >= n ? <Check size={16} /> : n}
+                </div>
+              ))}
+            </div>
+            <p className="shadow-listen-status">
+              {listensCompleted >= 3
+                ? `${listensCompleted} full listens completed`
+                : `Listen ${Math.min(listensCompleted + 1, 3)} of 3 · Focus on rhythm & meaning without reading`}
+            </p>
+
+            <div className="shadow-audio-track">
+              <Waveform active={playing} />
+              <div className="shadow-time-row">
+                <span>
+                  {formatAudioTime(Math.min(audioTime, lesson.warmupDuration))}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={lesson.warmupDuration}
+                  value={Math.min(audioTime, lesson.warmupDuration)}
+                  step={0.1}
+                  aria-label="Audio position"
+                  onChange={(event) => {
+                    const audio = audioRef.current;
+                    if (!audio) return;
+                    const v = Number(event.target.value);
+                    audio.currentTime = v;
+                    setAudioTime(v);
+                  }}
+                />
+                <span>{formatAudioTime(lesson.warmupDuration)}</span>
+              </div>
+            </div>
+
+            {preparing && (
+              <p className="small muted">Preparing your private audio…</p>
+            )}
+            {step1AutoMessage && (
+              <p className="shadow-resume-note">{step1AutoMessage}</p>
+            )}
+
+            <div className="shadow-controls">
+              <button
+                type="button"
+                onClick={() => seekStep1(-5)}
+                disabled={!ready}
+                aria-label="Back five seconds"
+              >
+                −5s
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={toggleStep1Playback}
+                disabled={!ready}
+              >
+                {playing ? (
+                  <Pause size={18} fill="currentColor" />
+                ) : (
+                  <Volume2 size={18} />
+                )}
+                {playing
+                  ? "Pause"
+                  : listensCompleted >= 3
+                    ? "Listen again"
+                    : audioTime > 1 && audioTime < lesson.warmupDuration - 1
+                      ? "Continue"
+                      : `Play listen ${listensCompleted + 1} / 3`}
+              </button>
+              <button
+                type="button"
+                onClick={() => seekStep1(5)}
+                disabled={!ready}
+                aria-label="Forward five seconds"
+              >
+                +5s
+              </button>
+            </div>
+          </section>
+
+          {showStep1Prompt && (
+            <section
+              className="card shadow-step1-prompt"
+              role="region"
+              aria-label="Finished listening"
+            >
+              <span className="eyebrow">
+                <Sparkles size={14} style={{ verticalAlign: "-2px" }} />{" "}
+                {listensCompleted} LISTENS COMPLETE
+              </span>
+              <h2>Ready for the bilingual script?</h2>
+              <p className="muted">
+                You’ve listened to the full audio {listensCompleted} times.
+                Would you like to listen one more time, or move on to Step 2 to
+                read line by line and save new vocabulary?
+              </p>
+              <div className="shadow-prompt-actions">
+                <Button
+                  secondary
+                  disabled={!ready}
+                  onClick={() => void startStep1Listen(true)}
+                >
+                  <RotateCcw size={17} /> Listen 1 more time
+                </Button>
+                <Button onClick={() => unlockAndGo(2)}>
+                  Move to Step 2 <ArrowRight size={18} />
+                </Button>
+              </div>
+            </section>
+          )}
+
+          {!showStep1Prompt && listensCompleted >= 3 && (
+            <Button onClick={() => unlockAndGo(2)}>
+              Continue to Step 2: Bilingual Script <ArrowRight size={18} />
+            </Button>
+          )}
+        </main>
+      ) : step === 2 ? (
+        /* ==================== STEP 2: BILINGUAL SCRIPT & SAVE VOCAB ==================== */
+        <main className="shadow-player-main">
+          <div className="shadow-player-heading">
+            <span className="eyebrow">STEP 2 OF 4 · READ & COLLECT VOCABULARY</span>
+            <h1>Read line by line & save new words</h1>
+            <p>
+              Tap any English word to note it into your Library, or tap two
+              words in the same sentence to select a phrase.
+            </p>
+          </div>
+
+          <div className="shadow-step2-bar card">
+            <div>
+              <b>
+                <Bookmark size={16} style={{ verticalAlign: "-3px" }} />{" "}
+                {lessonNotes.length}{" "}
+                {lessonNotes.length === 1 ? "word" : "words"} saved in this
+                lesson
+              </b>
+              <p className="small muted">
+                Saved words will be quizzed in tomorrow’s Library review before
+                your next Shadowing.
+              </p>
+            </div>
+            <Button onClick={() => unlockAndGo(3)}>
+              Next: Step 3 <ArrowRight size={17} />
+            </Button>
+          </div>
+
+          <div className="shadow-script-cards">
+            {lesson.lines.map((line, index) => {
+              const cue = lesson.warmupCues[index];
+              const tokens = tokenizeScriptLine(line.text);
+              const lineSavedNotes = lessonNotes.filter(
+                (n) => n.lineId === line.id,
+              );
+              const isSelectedLine = selection?.lineId === line.id;
+              const isPlayingThis = playing && playingLineId === line.id;
+              const savedNormalizedPhrases = lineSavedNotes.map((n) =>
+                normalize(n.text),
+              );
+
+              return (
+                <section
+                  key={line.id}
+                  className={
+                    "card shadow-script-line" +
+                    (isPlayingThis ? " is-playing" : "")
+                  }
+                >
+                  <div className="shadow-script-line-head">
+                    <span>
+                      {line.id}. {line.speaker.toUpperCase()}
+                    </span>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={!ready}
+                      onClick={() => {
+                        if (isPlayingThis) {
+                          audioRef.current?.pause();
+                          setPlaying(false);
+                          setPlayingLineId(null);
+                        } else if (cue) {
+                          void playClip(cue.start, cue.end, "step2-line", line.id);
+                        }
+                      }}
+                    >
+                      {isPlayingThis ? (
+                        <>
+                          <Pause size={15} /> Stop
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 size={15} /> Play line
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <p className="shadow-clickable-sentence">
+                    {tokens.map((token) => {
+                      const inSelection =
+                        isSelectedLine &&
+                        token.index >= selection.start &&
+                        token.index <= selection.end;
+                      const isWordSaved = savedNormalizedPhrases.some((phrase) =>
+                        phrase.split(/\s+/).includes(normalize(token.clean)),
+                      );
+                      return (
+                        <span key={token.index} className="shadow-token-wrap">
+                          {token.leading}
+                          {token.selectable ? (
+                            <button
+                              type="button"
+                              className={
+                                "shadow-word-token" +
+                                (inSelection ? " is-selected" : "") +
+                                (isWordSaved ? " is-saved" : "")
+                              }
+                              onClick={() =>
+                                handleTokenTap(line.id, token.index)
+                              }
+                            >
+                              {token.clean}
+                            </button>
+                          ) : (
+                            token.raw
+                          )}
+                          {token.trailing}{" "}
+                        </span>
+                      );
+                    })}
+                  </p>
+
+                  <p className="shadow-script-vi">{line.translation}</p>
+
+                  {isSelectedLine && selection && (
+                    <div className="shadow-selection-bar">
+                      <div className="shadow-selection-phrase">
+                        <span>Selected:</span>
+                        <b>
+                          {extractSelectedPhrase(
+                            tokens,
+                            selection.start,
+                            selection.end,
+                          )}
+                        </b>
+                      </div>
+                      <div className="shadow-selection-actions">
+                        <button
+                          type="button"
+                          className="chip-btn"
+                          disabled={selection.start === 0}
+                          onClick={() =>
+                            setSelection({
+                              ...selection,
+                              start: Math.max(0, selection.start - 1),
+                            })
+                          }
+                        >
+                          ← Expand
+                        </button>
+                        <button
+                          type="button"
+                          className="chip-btn"
+                          disabled={selection.end >= tokens.length - 1}
+                          onClick={() =>
+                            setSelection({
+                              ...selection,
+                              end: Math.min(tokens.length - 1, selection.end + 1),
+                            })
+                          }
+                        >
+                          Expand →
+                        </button>
+                        <button
+                          type="button"
+                          className="chip-btn primary"
+                          onClick={openSaveModalForSelection}
+                        >
+                          <BookmarkPlus size={15} /> Save to Library
+                        </button>
+                        <button
+                          type="button"
+                          className="chip-btn"
+                          onClick={() => setSelection(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {lineSavedNotes.length > 0 && (
+                    <div className="shadow-saved-chips">
+                      {lineSavedNotes.map((note) => (
+                        <span key={note.id} className="shadow-saved-chip">
+                          <button
+                            type="button"
+                            className="shadow-saved-chip-edit"
+                            onClick={() => {
+                              setNoteError("");
+                              setNoteModal({
+                                existingId: note.id,
+                                lineId: note.lineId,
+                                text: note.text,
+                                meaningVi: note.meaningVi,
+                                exampleEn: note.exampleEn,
+                                exampleVi: note.exampleVi,
+                              });
+                            }}
+                          >
+                            <b>{note.text}</b> · {note.meaningVi}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${note.text}`}
+                            className="shadow-saved-chip-del"
+                            onClick={() => void onRemoveNote(note.id)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+
+          <Button onClick={() => unlockAndGo(3)}>
+            I understand the story · Start Step 3 (Dictation){" "}
+            <ArrowRight size={18} />
+          </Button>
+        </main>
+      ) : step === 3 ? (
+        /* ==================== STEP 3: LINE-BY-LINE DICTATION (>80%) ==================== */
+        <main className="shadow-player-main">
+          <div className="shadow-player-heading">
+            <span className="eyebrow">
+              STEP 3 OF 4 · LINE-BY-LINE SHADOWING & DICTATION
+            </span>
+            <h1>
+              Line {step3Index + 1} of {lesson.lines.length}
+            </h1>
+            <p>
+              Listen to the line, then speak with Dictation until your match is
+              over {DICTATION_PASS_THRESHOLD}%.
+            </p>
+          </div>
+
+          <div className="shadow-step3-progress card">
+            <div className="shadow-step3-progress-row">
+              <span>
+                <b>{passedCount}</b> / {lesson.lines.length} lines passed (&gt;
+                {DICTATION_PASS_THRESHOLD}%)
+              </span>
+              <div className="shadow-step3-nav">
+                <button
+                  type="button"
+                  className="chip-btn"
+                  disabled={step3Index === 0}
+                  onClick={() => goToStep3Line(step3Index - 1)}
+                >
+                  <ChevronLeft size={16} /> Prev
+                </button>
+                <button
+                  type="button"
+                  className="chip-btn"
+                  disabled={
+                    step3Index >= lesson.lines.length - 1 || !currentLinePassed
+                  }
+                  onClick={() => goToStep3Line(step3Index + 1)}
+                >
+                  Next <ChevronRight size={16} />
+                </button>
+              </div>
+            </div>
+            <ProgressBar value={(passedCount / lesson.lines.length) * 100} />
+          </div>
+
+          <section className="card shadow-dictation-card">
+            <div className="shadow-line-top">
+              <span>
+                {currentStep3Line.speaker.toUpperCase()} · LINE{" "}
+                {currentStep3Line.id} OF {lesson.lines.length}
+              </span>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setShowStep3Meaning((v) => !v)}
+              >
+                <Eye size={16} />{" "}
+                {showStep3Meaning ? "Hide meaning" : "Show meaning"}
+              </button>
+            </div>
+
+            <h2 className="shadow-dictation-reference">
+              {spokenText.trim()
+                ? dictationResult.words.map((item, idx) => (
+                    <span
+                      key={idx}
+                      className={
+                        item.matched ? "word-matched" : "word-missed"
+                      }
+                    >
+                      {item.text}{" "}
+                    </span>
+                  ))
+                : currentStep3Line.text}
+            </h2>
+            {showStep3Meaning && (
+              <p className="shadow-translation">
+                {currentStep3Line.translation}
+              </p>
+            )}
+
+            <div className="shadow-dictation-audio-btns">
+              <Button
+                secondary
+                disabled={!ready}
+                onClick={() => {
+                  const cue = lesson.warmupCues[step3Index];
+                  if (cue)
+                    void playClip(
+                      cue.start,
+                      cue.end,
+                      "step3-line",
+                      currentStep3Line.id,
+                    );
+                }}
+              >
+                <Volume2 size={17} /> Listen 1×
+              </Button>
+              <Button
+                secondary
+                disabled={!ready}
+                onClick={() => {
+                  const cue = lesson.shadowingCues[step3Index];
+                  if (cue)
+                    void playClip(
+                      lesson.warmupDuration + cue.firstStart,
+                      lesson.warmupDuration + cue.firstEnd,
+                      "step3-line",
+                      currentStep3Line.id,
+                    );
+                }}
+              >
+                <Volume2 size={17} /> Slow 0.75×
+              </Button>
+            </div>
+
+            <div className="shadow-dictation-input-block">
+              <div className="shadow-dictation-mic-row">
+                {speechSupported && (
+                  <button
+                    type="button"
+                    className={
+                      "shadow-mic-btn" + (listeningMic ? " is-listening" : "")
+                    }
+                    onClick={toggleMic}
+                  >
+                    {listeningMic ? <MicOff size={18} /> : <Mic size={18} />}
+                    {listeningMic ? "Stop Dictation" : "Tap to Speak (Mic)"}
+                  </button>
+                )}
+                {spokenText && (
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    onClick={() => {
+                      stopMic();
+                      setSpokenText("");
+                    }}
+                  >
+                    <RotateCcw size={14} /> Clear
+                  </button>
+                )}
+              </div>
+
+              <label className="shadow-dictation-label">
+                <span>
+                  Your dictated sentence (you can also tap here & use your
+                  keyboard’s 🎙 Dictation button)
+                </span>
+                <textarea
+                  rows={3}
+                  value={spokenText}
+                  onChange={(e) => setSpokenText(e.target.value)}
+                  placeholder="Tap the Mic button above or use your device keyboard Dictation to speak this line…"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                />
+              </label>
+
+              {micError && (
+                <p className="small error" role="alert">
+                  {micError}
+                </p>
+              )}
+
+              <div
+                className={
+                  "shadow-score-box" +
+                  (currentLinePassed
+                    ? " is-pass"
+                    : spokenText.trim()
+                      ? " is-retry"
+                      : "")
+                }
+              >
+                <div className="shadow-score-head">
+                  <span>Similarity score</span>
+                  <strong>
+                    {spokenText.trim()
+                      ? `${dictationResult.score}%`
+                      : currentLineBestScore > 0
+                        ? `Best: ${currentLineBestScore}%`
+                        : "0%"}
+                  </strong>
+                </div>
+                <ProgressBar
+                  value={
+                    spokenText.trim()
+                      ? dictationResult.score
+                      : currentLineBestScore
+                  }
+                  label="Dictation similarity score"
+                />
+                <p className="small">
+                  {currentLinePassed ? (
+                    <>
+                      <Check size={15} style={{ verticalAlign: "-3px" }} />{" "}
+                      Passed (&gt;{DICTATION_PASS_THRESHOLD}%)! Great job — move
+                      to the next line.
+                    </>
+                  ) : spokenText.trim() ? (
+                    `Keep going! Aim for over ${DICTATION_PASS_THRESHOLD}% match (red words were missed or different).`
+                  ) : (
+                    `Speak this sentence clearly to score over ${DICTATION_PASS_THRESHOLD}%.`
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {step3Index < lesson.lines.length - 1 ? (
+              <Button
+                disabled={!currentLinePassed}
+                onClick={() => goToStep3Line(step3Index + 1)}
+              >
+                {currentLinePassed ? (
+                  <>
+                    Next line ({step3Index + 2} / {lesson.lines.length}){" "}
+                    <ArrowRight size={18} />
+                  </>
+                ) : (
+                  `Reach > ${DICTATION_PASS_THRESHOLD}% to continue`
+                )}
+              </Button>
+            ) : (
+              <Button
+                disabled={passedCount < lesson.lines.length && !currentLinePassed}
+                onClick={() => unlockAndGo(4)}
+              >
+                {passedCount >= lesson.lines.length || currentLinePassed ? (
+                  <>
+                    Move to Step 4: Full Shadowing <ArrowRight size={18} />
+                  </>
+                ) : (
+                  `Complete all lines (> ${DICTATION_PASS_THRESHOLD}%) to unlock Step 4`
+                )}
+              </Button>
+            )}
+          </section>
+        </main>
+      ) : (
+        /* ==================== STEP 4: FULL-LESSON SHADOWING ==================== */
+        <main className="shadow-player-main">
+          <div className="shadow-player-heading">
+            <span className="eyebrow">STEP 4 OF 4 · FULL-LESSON SHADOWING</span>
+            <h1>Shadow the whole story</h1>
+            <p>
+              {lesson.level} · {lesson.lines.length} lines · Choose your rounds
+              and shadow smoothly all the way to the end.
+            </p>
+          </div>
+
+          <section
+            className={`card shadow-setup ${step4Started ? "shadow-setup-compact" : ""}`}
+          >
+            <h2>Practice rounds</h2>
+            {!step4Started && (
+              <p className="muted">
+                Complete at least 1× round to finish today’s Shadowing and earn
+                your daily meal. Audio keeps playing even when your phone screen
+                locks.
+              </p>
+            )}
+            <RepeatOptions
+              lesson={lesson}
+              value={step4Repeats}
+              onChange={changeStep4Repeats}
+            />
+          </section>
+
+          <section className="card shadow-audio-card">
+            <div className="shadow-audio-track">
+              <Waveform active={playing} />
+              <div className="shadow-time-row">
+                <span>{formatAudioTime(step4Time)}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={totalStep4Duration}
+                  value={Math.min(step4Time, totalStep4Duration)}
+                  step={0.1}
+                  aria-label="Audio position"
+                  onChange={(event) => {
+                    const audio = audioRef.current;
+                    if (!audio) return;
+                    const v = Number(event.target.value);
+                    audio.currentTime = v;
+                    setStep4Time(v);
+                    persistFlow({ step4Time: v });
+                  }}
+                />
+                <span>{formatAudioTime(totalStep4Duration)}</span>
+              </div>
+            </div>
+          </section>
+
+          {preparing && (
+            <p className="small muted">Preparing your private audio…</p>
+          )}
+
+          {step4Position.phase === "practice" && (
+            <p className="shadow-round">
+              <Clock3 size={15} /> Round {step4Position.round} of {step4Repeats}
+            </p>
+          )}
+
+          <section className="card shadow-line-card">
+            <div className="shadow-line-top">
+              <span>
+                {step4ActiveLine.speaker.toUpperCase()} · LINE{" "}
+                {step4Position.line} OF {lesson.lines.length}
+              </span>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setStep4Meaning((value) => !value)}
+                aria-pressed={step4Meaning}
+              >
+                <Eye size={17} /> {step4Meaning ? "Hide meaning" : "Show meaning"}
+              </button>
+            </div>
+            <h2>{step4ActiveLine.text}</h2>
+            {step4Meaning && (
+              <p className="shadow-translation">
+                {step4ActiveLine.translation}
+              </p>
+            )}
+            {step4Position.phase === "practice" && (
+              <div className="shadow-stages">
+                {["0.75× Listen", "Your turn", "1× Replay", "Next line"].map(
+                  (stage) => (
+                    <span
+                      key={stage}
+                      className={step4Position.stage === stage ? "active" : ""}
+                    >
+                      {stage === "Your turn" &&
+                      step4Position.stage === stage
+                        ? `${Math.ceil(step4Position.remaining)}s · `
+                        : ""}
+                      {stage}
+                    </span>
+                  ),
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="card shadow-transcript">
+            <h2>Transcript</h2>
+            <div ref={transcriptRef} className="shadow-transcript-list">
+              {lesson.lines.map((line) => (
+                <div
+                  key={line.id}
+                  data-line={line.id}
+                  className={line.id === step4Position.line ? "active" : ""}
+                >
+                  <span>{line.id}</span>
+                  <b>{line.speaker}</b>
+                  <p>{line.text}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <div className="shadow-controls">
+            <button
+              type="button"
+              onClick={() => seekStep4(-10)}
+              aria-label="Back ten seconds"
+            >
+              −10s
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void toggleStep4Playback()}
+              disabled={!ready}
+            >
+              {playing ? (
+                <Pause size={18} fill="currentColor" />
+              ) : (
+                <Volume2 size={18} />
+              )}
+              {playing
+                ? "Pause"
+                : step4Started
+                  ? "Continue"
+                  : `Start ${step4Repeats}× Shadowing`}
+            </button>
+            <button
+              type="button"
+              onClick={() => seekStep4(10)}
+              aria-label="Forward ten seconds"
+            >
+              +10s
+            </button>
+          </div>
+          <p className="shadow-safety">
+            Set your rounds before you travel. Keep your phone away while
+            moving.
+          </p>
+        </main>
+      )}
+
+      {noteModal && (
+        <Modal
+          title={
+            noteModal.existingId
+              ? "Edit saved Library word"
+              : "Save to your Library"
+          }
+          onClose={() => !savingNote && setNoteModal(null)}
+        >
+          <div className="shadow-note-form">
+            {noteModal.matchedWord && (
+              <p className="shadow-note-match-badge">
+                <Sparkles size={14} /> Matched in dictionary (
+                {noteModal.matchedWord.ipaUS ||
+                  noteModal.matchedWord.partOfSpeech}
+                ) — meaning auto-filled
+              </p>
+            )}
+            <label>
+              <span>Word or phrase</span>
+              <input
+                value={noteModal.text}
+                onChange={(e) =>
+                  setNoteModal({ ...noteModal, text: e.target.value })
+                }
+                placeholder="e.g. catch my breath"
+              />
+            </label>
+            <label>
+              <span>Vietnamese meaning (for tomorrow’s review)</span>
+              <input
+                value={noteModal.meaningVi}
+                onChange={(e) =>
+                  setNoteModal({ ...noteModal, meaningVi: e.target.value })
+                }
+                placeholder="Nhập nghĩa tiếng Việt ngắn gọn…"
+                autoFocus
+              />
+            </label>
+            <div className="shadow-note-context">
+              <small>CONTEXT FROM THIS LESSON</small>
+              <p>{noteModal.exampleEn}</p>
+              <p className="muted">{noteModal.exampleVi}</p>
+            </div>
+            {noteError && (
+              <p className="error" role="alert">
+                {noteError}
+              </p>
+            )}
+            <Button
+              disabled={savingNote}
+              onClick={() => void submitNote()}
+            >
+              {savingNote
+                ? "Saving…"
+                : noteModal.existingId
+                  ? "Update note"
+                  : "Save to Library"}
+            </Button>
+            <Button
+              secondary
+              disabled={savingNote}
+              onClick={() => setNoteModal(null)}
+            >
+              Cancel
+            </Button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
 }

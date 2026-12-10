@@ -159,7 +159,7 @@ describe("vocabulary pilot", () => {
         completedAt: day + "T09:00:00+07:00",
       });
       expect(pendingReview(learning, day)).toHaveLength(0);
-      expect(dailyStats(learning, day).tickets).toBe(1);
+      expect(learning.records.some((r) => r.id === id)).toBe(true);
     }
   });
 });
