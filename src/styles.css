@@ -5181,8 +5181,13 @@ textarea {
   font-weight: 600;
   cursor: pointer;
 }
-.shadow-clear-btn:hover {
+.shadow-clear-btn:hover:not(:disabled) {
   background: var(--softest);
+}
+.shadow-clear-btn:disabled,
+.shadow-mic-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 @keyframes mic-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(201, 61, 61, 0.35); }
