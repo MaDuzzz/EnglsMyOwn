@@ -54,6 +54,7 @@ import {
   playAnswerFeedback,
   playCompletionFanfare,
   prepareCompletionAudio,
+  stopFeedbackVoice,
 } from "../lib/feedbackAudio";
 import { Button, Empty, Modal, ProgressBar } from "./ui";
 
@@ -75,19 +76,35 @@ type SpeechRecognitionLike = {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives?: number;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error?: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 };
 
 type SpeechRecognitionEventLike = {
+  resultIndex?: number;
   results: ArrayLike<{
     isFinal: boolean;
     0: { transcript: string };
   }>;
 };
+
+function setIOSAudioSession(mode: "playback" | "play-and-record" | "auto") {
+  try {
+    const nav = navigator as unknown as {
+      audioSession?: { type: string };
+    };
+    if (nav.audioSession && nav.audioSession.type !== mode) {
+      nav.audioSession.type = mode;
+    }
+  } catch {
+    // Ignore on browsers without Safari AudioSession API.
+  }
+}
 
 function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
   if (typeof window === "undefined") return null;
@@ -642,8 +659,13 @@ function ShadowingFlow({
     savedFlow?.passedLines || {},
   );
   const [spokenText, setSpokenText] = useState("");
+  const spokenTextRef = useRef("");
+  spokenTextRef.current = spokenText;
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [textareaFocused, setTextareaFocused] = useState(false);
   const [showStep3Meaning, setShowStep3Meaning] = useState(true);
   const [listeningMic, setListeningMic] = useState(false);
+  const [micStopping, setMicStopping] = useState(false);
   const [micError, setMicError] = useState("");
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const speechSupported = useMemo(
@@ -651,6 +673,14 @@ function ShadowingFlow({
     [],
   );
   const passedSoundPlayedFor = useRef<number | null>(null);
+
+  function setDictationText(next: string, syncDom = true) {
+    spokenTextRef.current = next;
+    setSpokenText(next);
+    if (syncDom && textareaRef.current && textareaRef.current.value !== next) {
+      textareaRef.current.value = next;
+    }
+  }
 
   // Step 4 full shadowing state
   const [step4Repeats, setStep4Repeats] = useState<RepeatCount>(
@@ -816,6 +846,29 @@ function ShadowingFlow({
     };
   }, [demo, lesson.id, activeRepeats, loadAttempt, urlCache]);
 
+  // Sync iOS AudioSession mode when entering/leaving Step 3 so playback never blocks mic
+  useEffect(() => {
+    if (step === 3) {
+      setIOSAudioSession("auto");
+    } else {
+      setIOSAudioSession("playback");
+    }
+  }, [step]);
+
+  // Read-only fallback sync while textarea is focused so iOS Keyboard Dictation
+  // is always picked up even if WebKit skips an input event during composition.
+  useEffect(() => {
+    if (step !== 3 || !textareaFocused) return;
+    const timer = setInterval(() => {
+      const value = textareaRef.current?.value;
+      if (value !== undefined && value !== spokenTextRef.current) {
+        spokenTextRef.current = value;
+        setSpokenText(value);
+      }
+    }, 250);
+    return () => clearInterval(timer);
+  }, [step, textareaFocused]);
+
   // Record passed line score in Step 3 when crossing > 80%
   useEffect(() => {
     if (step !== 3 || !dictationResult.passed) return;
@@ -825,31 +878,52 @@ function ShadowingFlow({
       if (existing >= dictationResult.score) return prev;
       return { ...prev, [lineId]: dictationResult.score };
     });
-    if (passedSoundPlayedFor.current !== lineId) {
+    if (passedSoundPlayedFor.current !== lineId && !listeningMic) {
       passedSoundPlayedFor.current = lineId;
-      playAnswerFeedback(true);
+      // Chime only (spokenPraise=false) so speechSynthesis never hijacks iOS mic session
+      playAnswerFeedback(true, false);
     }
-  }, [step, dictationResult.passed, dictationResult.score, currentStep3Line.id]);
+  }, [step, dictationResult.passed, dictationResult.score, currentStep3Line.id, listeningMic]);
 
-  // Stop mic when changing step or line or unmounting
-  function stopMic() {
-    if (recognitionRef.current) {
+  // Gracefully stop mic while preserving onresult so iOS Safari flushes final transcript
+  function finishMic() {
+    const rec = recognitionRef.current;
+    if (!rec) {
+      setListeningMic(false);
+      setMicStopping(false);
+      return;
+    }
+    setMicStopping(true);
+    try {
+      rec.stop();
+    } catch {
+      abortMic();
+    }
+  }
+
+  // Immediately abort mic and release hardware (used when switching lines, playing audio, or using keyboard dictation)
+  function abortMic() {
+    const rec = recognitionRef.current;
+    if (rec) {
+      recognitionRef.current = null;
       try {
-        recognitionRef.current.onresult = null;
-        recognitionRef.current.onerror = null;
-        recognitionRef.current.onend = null;
-        recognitionRef.current.stop();
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        if (typeof rec.abort === "function") rec.abort();
+        else rec.stop();
       } catch {
         /* ignore */
       }
-      recognitionRef.current = null;
     }
     setListeningMic(false);
+    setMicStopping(false);
   }
 
   useEffect(() => {
     return () => {
-      stopMic();
+      abortMic();
+      setIOSAudioSession("playback");
       audioRef.current?.pause();
     };
   }, []);
@@ -919,7 +993,7 @@ function ShadowingFlow({
     mode: "step1" | "step2-line" | "step3-line",
     lineId?: number,
   ) {
-    stopMic();
+    abortMic();
     const audio = audioRef.current;
     if (!audio || !ready) return;
     setAudioError("");
@@ -978,7 +1052,7 @@ function ShadowingFlow({
 
   function switchStep(target: FlowStep) {
     if (target > maxStep) return;
-    stopMic();
+    abortMic();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     segmentModeRef.current = null;
@@ -1002,7 +1076,7 @@ function ShadowingFlow({
 
   function unlockAndGo(target: FlowStep) {
     setMaxStep((prev) => (prev < target ? target : prev));
-    stopMic();
+    abortMic();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     segmentModeRef.current = null;
@@ -1110,7 +1184,9 @@ function ShadowingFlow({
   // Step 3: Dictation controls
   function toggleMic() {
     if (listeningMic) {
-      stopMic();
+      // If user taps Stop while already stopping, force-abort to unstick Safari
+      if (micStopping) abortMic();
+      else finishMic();
       return;
     }
     const Ctor = getSpeechRecognitionCtor();
@@ -1120,45 +1196,71 @@ function ShadowingFlow({
       );
       return;
     }
+    stopFeedbackVoice();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     setPlaying(false);
     setPlayingLineId(null);
+    setIOSAudioSession("auto");
     setMicError("");
+    setDictationText("", true);
     try {
       const recognition = new Ctor();
       recognition.lang = "en-US";
       recognition.continuous = false;
       recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
       recognition.onresult = (event) => {
-        let combined = "";
+        const parts: string[] = [];
         for (let i = 0; i < event.results.length; i++) {
-          combined += event.results[i][0].transcript;
+          const piece = event.results[i]?.[0]?.transcript?.trim();
+          if (piece) parts.push(piece);
         }
-        setSpokenText(combined.trim());
+        const combined = parts.join(" ").replace(/\s+/g, " ").trim();
+        if (combined) setDictationText(combined, true);
       };
       recognition.onerror = (event) => {
-        setListeningMic(false);
         recognitionRef.current = null;
-        if (event.error === "not-allowed") {
+        setListeningMic(false);
+        setMicStopping(false);
+        const code = event.error || "";
+        if (code === "not-allowed" || code === "service-not-allowed") {
           setMicError(
-            "Microphone permission was denied. You can allow mic access or use your keyboard Dictation (🎙) inside the text box.",
+            "Microphone or Speech Recognition permission is blocked. Allow microphone in Safari settings, or tap the text box below and use your iPhone keyboard 🎙 Dictation.",
           );
-        } else if (event.error !== "aborted" && event.error !== "no-speech") {
+        } else if (code === "audio-capture") {
           setMicError(
-            "Dictation paused. Try again or use your keyboard Dictation (🎙).",
+            "No microphone was detected or another app is using it. Try again or use your keyboard 🎙 Dictation.",
+          );
+        } else if (code === "no-speech") {
+          setMicError(
+            "No speech was heard. Speak closer to the mic, or tap the text box and use your keyboard 🎙 Dictation.",
+          );
+        } else if (code === "network") {
+          setMicError(
+            "Speech recognition needs an active connection. Check your network or use your keyboard 🎙 Dictation.",
+          );
+        } else if (code !== "aborted") {
+          setMicError(
+            "In-app dictation could not capture speech. Tap the text box below and use your keyboard 🎙 Dictation.",
           );
         }
       };
       recognition.onend = () => {
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
         setListeningMic(false);
-        recognitionRef.current = null;
+        setMicStopping(false);
       };
       recognitionRef.current = recognition;
       recognition.start();
       setListeningMic(true);
+      setMicStopping(false);
     } catch {
+      recognitionRef.current = null;
       setListeningMic(false);
+      setMicStopping(false);
       setMicError(
         "Could not start in-app mic. Tap the text box to use your keyboard Dictation (🎙).",
       );
@@ -1166,13 +1268,13 @@ function ShadowingFlow({
   }
 
   function goToStep3Line(nextIndex: number) {
-    stopMic();
+    abortMic();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     setPlaying(false);
     setPlayingLineId(null);
     setMicError("");
-    setSpokenText("");
+    setDictationText("", true);
     passedSoundPlayedFor.current = null;
     setStep3Index(Math.max(0, Math.min(lesson.lines.length - 1, nextIndex)));
   }
@@ -1280,7 +1382,7 @@ function ShadowingFlow({
   }
 
   function handleClose() {
-    stopMic();
+    abortMic();
     audioRef.current?.pause();
     persistFlow();
     onClose();
@@ -1967,7 +2069,11 @@ function ShadowingFlow({
                     onClick={toggleMic}
                   >
                     {listeningMic ? <MicOff size={18} /> : <Mic size={18} />}
-                    {listeningMic ? "Stop Dictation" : "Tap to Speak (Mic)"}
+                    {listeningMic
+                      ? micStopping
+                        ? "Processing…"
+                        : "Stop Dictation"
+                      : "Tap to Speak (Mic)"}
                   </button>
                 )}
                 {spokenText && (
@@ -1975,8 +2081,8 @@ function ShadowingFlow({
                     type="button"
                     className="shadow-clear-btn"
                     onClick={() => {
-                      stopMic();
-                      setSpokenText("");
+                      abortMic();
+                      setDictationText("", true);
                     }}
                   >
                     <RotateCcw size={16} /> Clear
@@ -1984,19 +2090,52 @@ function ShadowingFlow({
                 )}
               </div>
 
+              {listeningMic && (
+                <p className="small muted" role="status" style={{ margin: 0 }}>
+                  Listening in English… Speak the sentence clearly, then tap
+                  Stop (or pause briefly).
+                </p>
+              )}
+
               <label className="shadow-dictation-label">
                 <span>
                   Your dictated sentence (tap here to use your keyboard’s 🎙
                   Dictation button)
                 </span>
                 <textarea
+                  key={`dictation-${currentStep3Line.id}`}
+                  ref={textareaRef}
                   rows={3}
-                  value={spokenText}
-                  onChange={(e) => setSpokenText(e.target.value)}
-                  placeholder="Tap the Mic button above or use your device keyboard Dictation to speak this line…"
+                  defaultValue=""
+                  lang="en-US"
                   autoComplete="off"
-                  autoCorrect="off"
-                  spellCheck={false}
+                  onFocus={() => {
+                    abortMic();
+                    stopFeedbackVoice();
+                    audioRef.current?.pause();
+                    segmentEndRef.current = null;
+                    setPlaying(false);
+                    setPlayingLineId(null);
+                    setIOSAudioSession("auto");
+                    setTextareaFocused(true);
+                  }}
+                  onBlur={(e) => {
+                    setTextareaFocused(false);
+                    setDictationText(e.currentTarget.value, false);
+                  }}
+                  onCompositionUpdate={(e) =>
+                    setDictationText(e.currentTarget.value, false)
+                  }
+                  onCompositionEnd={(e) =>
+                    setDictationText(e.currentTarget.value, false)
+                  }
+                  onInput={(e) =>
+                    setDictationText(e.currentTarget.value, false)
+                  }
+                  onChange={(e) =>
+                    setDictationText(e.currentTarget.value, false)
+                  }
+                  placeholder="Tap the Mic button above or tap here and press your keyboard’s 🎙 Dictation…"
                 />
               </label>
 
