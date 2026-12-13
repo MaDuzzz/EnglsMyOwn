@@ -121,4 +121,46 @@ describe("private shadowing media", () => {
     });
     expect((await worker.fetch(unauthReq, env)).status).toBe(403);
   });
+
+  it("issues signed WebSocket live-tickets and upgrades to Deepgram Flux only with valid signature", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      fields: { status: { stringValue: "approved" } },
+    }))));
+    const ticketRes = await worker.fetch(
+      new Request(`${base}/v1/live-ticket`, {
+        method: "POST",
+        headers: { origin, authorization: `Bearer ${token}` },
+      }),
+      env,
+    );
+    expect(ticketRes.status).toBe(200);
+    const { url } = await ticketRes.json();
+    expect(url).toMatch(/^wss:\/\/shadow\.example\.workers\.dev\/v1\/live\?exp=\d+&sig=/);
+
+    const httpUrl = url.replace(/^wss:/, "https:");
+    // Missing Upgrade header -> 426
+    expect((await worker.fetch(new Request(httpUrl, { headers: { origin } }), env)).status).toBe(426);
+    // Tampered signature -> 403
+    expect(
+      (await worker.fetch(new Request(`${base}/v1/live?exp=9999999999&sig=bad`, {
+        headers: { origin, upgrade: "websocket" },
+      }), env)).status,
+    ).toBe(403);
+
+    // Valid upgrade forwards to @cf/deepgram/flux with websocket: true
+    env.AI.run.mockResolvedValueOnce(new Response("upgraded", { status: 200 }));
+    const wsRes = await worker.fetch(
+      new Request(httpUrl, { headers: { origin, upgrade: "websocket" } }),
+      env,
+    );
+    expect(wsRes.status).toBe(200);
+    expect(env.AI.run).toHaveBeenCalledWith(
+      "@cf/deepgram/flux",
+      expect.objectContaining({
+        encoding: "linear16",
+        sample_rate: "16000",
+      }),
+      { websocket: true },
+    );
+  });
 });

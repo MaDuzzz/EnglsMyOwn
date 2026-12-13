@@ -59,10 +59,12 @@ import {
 import {
   AudioDictationRecorder,
   DictationController,
+  LiveFluxDictation,
   TranscribeUnavailableError,
   getSpeechRecognitionCtor,
   setIOSAudioSession,
   supportsAudioRecording,
+  supportsLiveStreaming,
   type MicPhase,
 } from "../lib/dictation";
 import { Button, Empty, Modal, ProgressBar } from "./ui";
@@ -632,19 +634,37 @@ function ShadowingFlow({
   const [micLevel, setMicLevel] = useState(0);
   const [micElapsed, setMicElapsed] = useState(0);
   const [micError, setMicError] = useState("");
+  const [liveAvailable, setLiveAvailable] = useState(true);
   const [whisperAvailable, setWhisperAvailable] = useState(true);
+  const liveTicketCacheRef = useRef<{ url: string; expiresAt: number } | null>(
+    null,
+  );
+  const currentStep3TextRef = useRef(
+    (lesson.lines[step3Index] || lesson.lines[0]).text,
+  );
+  currentStep3TextRef.current = (
+    lesson.lines[step3Index] || lesson.lines[0]
+  ).text;
   const speechSupported = useMemo(
     () => Boolean(getSpeechRecognitionCtor()),
     [],
   );
   const recordingSupported = useMemo(() => supportsAudioRecording(), []);
+  const liveSupported = useMemo(() => supportsLiveStreaming(), []);
+  const useLiveFlux =
+    !demo &&
+    Boolean(audioBase) &&
+    Boolean(auth?.currentUser) &&
+    liveSupported &&
+    liveAvailable;
   const useWhisperRecorder =
+    !useLiveFlux &&
     !demo &&
     Boolean(audioBase) &&
     Boolean(auth?.currentUser) &&
     recordingSupported &&
     whisperAvailable;
-  const canUseMic = useWhisperRecorder || speechSupported;
+  const canUseMic = useLiveFlux || useWhisperRecorder || speechSupported;
   const passedSoundPlayedFor = useRef<number | null>(null);
   const applyMicTranscript = (text: string) => {
     lastInputSourceRef.current = "mic";
@@ -698,9 +718,55 @@ function ShadowingFlow({
       },
     );
   }
+  const liveFluxRef = useRef<LiveFluxDictation | null>(null);
+  if (!liveFluxRef.current) {
+    liveFluxRef.current = new LiveFluxDictation(
+      {
+        onPhase: (phase) => setMicPhase(phase),
+        onTranscript: applyMicTranscript,
+        onError: (message) => setMicError(message),
+        onLevel: (level) => setMicLevel(level),
+        onElapsed: (sec) => setMicElapsed(sec),
+        shouldAutoStopImmediately: (transcript) =>
+          scoreDictation(currentStep3TextRef.current, transcript).passed,
+        onFallback: () => {
+          liveTicketCacheRef.current = null;
+          setLiveAvailable(false);
+          setMicError(
+            "Live streaming unavailable right now — switched to auto-stop Whisper mode. Tap Speak to continue.",
+          );
+        },
+      },
+      async () => {
+        const cached = liveTicketCacheRef.current;
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (cached && cached.expiresAt - nowSec > 45) {
+          return cached.url;
+        }
+        if (!audioBase || !auth?.currentUser) {
+          throw Error("Live audio service is not connected.");
+        }
+        const token = await auth.currentUser.getIdToken();
+        const response = await fetch(`${audioBase}/v1/live-ticket`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok || typeof body.url !== "string") {
+          throw Error(body.error || "Live speech ticket unavailable.");
+        }
+        liveTicketCacheRef.current = {
+          url: body.url,
+          expiresAt: Number(body.expiresAt) || nowSec + 300,
+        };
+        return body.url;
+      },
+    );
+  }
   const listeningMic = micPhase === "starting" || micPhase === "listening";
 
   function cancelAllMic() {
+    liveFluxRef.current?.cancel();
     audioRecorderRef.current?.cancel();
     dictationControllerRef.current?.cancel();
     setMicLevel(0);
@@ -943,6 +1009,7 @@ function ShadowingFlow({
 
   useEffect(() => {
     return () => {
+      liveFluxRef.current?.dispose();
       audioRecorderRef.current?.dispose();
       dictationControllerRef.current?.dispose();
       setIOSAudioSession("playback");
@@ -1204,46 +1271,7 @@ function ShadowingFlow({
   }
 
   // Step 3: Dictation controls
-  function toggleMic() {
-    if (micPhase === "stopping" || micPhase === "transcribing") return;
-    if (useWhisperRecorder) {
-      const recorder = audioRecorderRef.current;
-      if (!recorder) return;
-      if (micPhase === "starting" || micPhase === "listening") {
-        void recorder.finish().catch((err) => {
-          if (err instanceof TranscribeUnavailableError) {
-            setWhisperAvailable(false);
-            setMicError(
-              "Whisper endpoint is not deployed on the Worker yet — switched to browser mic. Tap Speak again or deploy the Worker update.",
-            );
-          }
-        });
-        return;
-      }
-      textareaRef.current?.blur();
-      stopFeedbackVoice();
-      audioRef.current?.pause();
-      segmentEndRef.current = null;
-      setPlaying(false);
-      setPlayingLineId(null);
-      setIOSAudioSession("auto");
-      setMicError("");
-      if (spokenTextRef.current || textareaRef.current?.value) {
-        lastInputSourceRef.current = "mic";
-        spokenTextRef.current = "";
-        setSpokenText("");
-        setDictationKey((k) => k + 1);
-      }
-      void recorder.start();
-      return;
-    }
-
-    const controller = dictationControllerRef.current;
-    if (!controller) return;
-    if (micPhase === "starting" || micPhase === "listening") {
-      controller.finish();
-      return;
-    }
+  function prepareMicStart() {
     textareaRef.current?.blur();
     stopFeedbackVoice();
     audioRef.current?.pause();
@@ -1258,6 +1286,48 @@ function ShadowingFlow({
       setSpokenText("");
       setDictationKey((k) => k + 1);
     }
+  }
+
+  function toggleMic() {
+    if (micPhase === "stopping" || micPhase === "transcribing") return;
+    if (useLiveFlux) {
+      const live = liveFluxRef.current;
+      if (!live) return;
+      if (micPhase === "starting" || micPhase === "listening") {
+        live.finish();
+        return;
+      }
+      prepareMicStart();
+      void live.start();
+      return;
+    }
+
+    if (useWhisperRecorder) {
+      const recorder = audioRecorderRef.current;
+      if (!recorder) return;
+      if (micPhase === "starting" || micPhase === "listening") {
+        void recorder.finish().catch((err) => {
+          if (err instanceof TranscribeUnavailableError) {
+            setWhisperAvailable(false);
+            setMicError(
+              "Whisper endpoint is unavailable — switched to browser mic. Tap Speak again.",
+            );
+          }
+        });
+        return;
+      }
+      prepareMicStart();
+      void recorder.start();
+      return;
+    }
+
+    const controller = dictationControllerRef.current;
+    if (!controller) return;
+    if (micPhase === "starting" || micPhase === "listening") {
+      controller.finish();
+      return;
+    }
+    prepareMicStart();
     controller.start("en-US");
   }
 
@@ -2071,11 +2141,15 @@ function ShadowingFlow({
                   >
                     {listeningMic ? <MicOff size={18} /> : <Mic size={18} />}
                     {micPhase === "starting"
-                      ? "Opening mic…"
+                      ? useLiveFlux
+                        ? "Connecting live mic…"
+                        : "Opening mic…"
                       : micPhase === "listening"
-                        ? useWhisperRecorder
-                          ? `Stop & Check · ${formatAudioTime(micElapsed)}`
-                          : "Stop Dictation"
+                        ? useLiveFlux
+                          ? `Listening live · ${formatAudioTime(micElapsed)}`
+                          : useWhisperRecorder
+                            ? `Listening · ${formatAudioTime(micElapsed)}`
+                            : "Stop Dictation"
                         : micPhase === "transcribing"
                           ? "Transcribing…"
                           : micPhase === "stopping"
@@ -2095,28 +2169,33 @@ function ShadowingFlow({
 
               {micPhase !== "idle" && (
                 <div className="shadow-mic-status" role="status">
-                  {useWhisperRecorder && micPhase === "listening" && (
-                    <span className="shadow-mic-meter" aria-hidden="true">
-                      {[0.4, 0.75, 1, 0.75, 0.4].map((scale, idx) => (
-                        <i
-                          key={idx}
-                          style={{
-                            height: `${Math.max(5, Math.round(5 + micLevel * 18 * scale))}px`,
-                          }}
-                        />
-                      ))}
-                    </span>
-                  )}
+                  {(useLiveFlux || useWhisperRecorder) &&
+                    micPhase === "listening" && (
+                      <span className="shadow-mic-meter" aria-hidden="true">
+                        {[0.4, 0.75, 1, 0.75, 0.4].map((scale, idx) => (
+                          <i
+                            key={idx}
+                            style={{
+                              height: `${Math.max(5, Math.round(5 + micLevel * 18 * scale))}px`,
+                            }}
+                          />
+                        ))}
+                      </span>
+                    )}
                   <p className="small muted" style={{ margin: 0 }}>
                     {micPhase === "starting"
-                      ? "Opening microphone…"
+                      ? useLiveFlux
+                        ? "Connecting live speech stream…"
+                        : "Opening microphone…"
                       : micPhase === "listening"
-                        ? useWhisperRecorder
-                          ? "Recording… Say the sentence clearly, then tap Stop & Check."
-                          : "Listening in English… Speak clearly, then tap Stop."
+                        ? useLiveFlux
+                          ? "Live — words appear as you speak and stop automatically when you finish."
+                          : useWhisperRecorder
+                            ? "Speak the sentence — auto-stops when you pause (or tap to stop early)."
+                            : "Listening in English… Speak clearly, then tap Stop."
                         : micPhase === "transcribing"
-                          ? "Transcribing your voice with Whisper…"
-                          : "Finishing recording…"}
+                          ? "Checking your pronunciation…"
+                          : "Finishing…"}
                   </p>
                 </div>
               )}

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AudioDictationRecorder,
   DictationController,
+  LiveFluxDictation,
+  downsampleToInt16,
   extractSpeechTranscript,
   type MicPhase,
   type SpeechRecognitionEventLike,
@@ -289,5 +291,132 @@ describe("AudioDictationRecorder (MediaRecorder + Whisper)", () => {
       "Second attempt transcript after clear",
     ]);
     expect(errors.filter(Boolean)).toEqual([]);
+  });
+});
+
+describe("LiveFluxDictation (real-time WebSocket streaming + EndOfTurn auto-stop)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("downsamples 48kHz Float32 audio cleanly to 16kHz Int16 PCM", () => {
+    const input = new Float32Array(480); // 10ms @ 48kHz
+    input.fill(0.5);
+    const out = downsampleToInt16(input, 48000, 16000);
+    expect(out.length).toBe(160); // 10ms @ 16kHz
+    expect(out[0]).toBeGreaterThan(16000);
+    expect(out[0]).toBeLessThanOrEqual(16384);
+  });
+
+  it("streams live transcripts, combines two sentences across pause, and auto-stops immediately when passing", async () => {
+    let stopTrackCalls = 0;
+    const sockets: FakeWS[] = [];
+
+    class FakeWS {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = 0;
+      binaryType = "blob";
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      sent: ArrayBuffer[] = [];
+      closed = false;
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      send(buf: ArrayBuffer) {
+        this.sent.push(buf);
+      }
+      close() {
+        this.closed = true;
+        this.readyState = 3;
+      }
+      openNow() {
+        this.readyState = 1;
+        this.onopen?.();
+      }
+      receive(obj: unknown) {
+        this.onmessage?.({ data: JSON.stringify(obj) });
+      }
+    }
+
+    class FakeAudioCtx {
+      sampleRate = 48000;
+      destination = {};
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: () => {}, disconnect: () => {} });
+      createScriptProcessor = () => ({
+        onaudioprocess: null,
+        connect: () => {},
+        disconnect: () => {},
+      });
+      createGain = () => ({ gain: { value: 1 }, connect: () => {}, disconnect: () => {} });
+    }
+
+    vi.stubGlobal("window", { AudioContext: FakeAudioCtx });
+    vi.stubGlobal("WebSocket", FakeWS);
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: () => { stopTrackCalls++; } }],
+        })),
+      },
+    });
+
+    vi.useFakeTimers();
+    const transcripts: string[] = [];
+    const fallbacks: string[] = [];
+    const live = new LiveFluxDictation(
+      {
+        onPhase: () => {},
+        onTranscript: (t) => transcripts.push(t),
+        onError: () => {},
+        shouldAutoStopImmediately: (t) => t.includes("before lunch"),
+        onFallback: (r) => fallbacks.push(r),
+      },
+      async () => "wss://shadow.example.workers.dev/v1/live?exp=9999999999&sig=ok",
+    );
+
+    expect(await live.start()).toBe(true);
+    const ws = sockets[0];
+    ws.openNow();
+    expect(live.getPhase()).toBe("listening");
+
+    // Live partial words
+    ws.receive({ type: "TurnInfo", event: "StartOfTurn", turn_index: 0, transcript: "I saw" });
+    ws.receive({ type: "TurnInfo", event: "Update", turn_index: 0, transcript: "I saw that too" });
+    expect(transcripts[transcripts.length - 1]).toBe("I saw that too");
+
+    // End of first sentence (not yet passed -> grace window stays open!)
+    ws.receive({ type: "TurnInfo", event: "EndOfTurn", turn_index: 0, transcript: "I saw that too." });
+    expect(live.getPhase()).toBe("listening");
+
+    // Learner continues second sentence within 600ms
+    vi.advanceTimersByTime(600);
+    ws.receive({
+      type: "TurnInfo",
+      event: "StartOfTurn",
+      turn_index: 1,
+      transcript: "The rain is supposed to start before lunch.",
+    });
+    ws.receive({
+      type: "TurnInfo",
+      event: "EndOfTurn",
+      turn_index: 1,
+      transcript: "The rain is supposed to start before lunch.",
+    });
+
+    // Passed immediately -> auto-stopped with 0ms wait and released mic track!
+    expect(transcripts[transcripts.length - 1]).toBe(
+      "I saw that too. The rain is supposed to start before lunch.",
+    );
+    expect(live.getPhase()).toBe("idle");
+    expect(ws.closed).toBe(true);
+    expect(stopTrackCalls).toBe(1);
+    expect(fallbacks).toEqual([]);
   });
 });

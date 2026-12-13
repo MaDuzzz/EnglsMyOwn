@@ -1,8 +1,10 @@
 const REPEATS = new Set([1, 3, 5, 7]);
 const TICKET_SECONDS = 60 * 60;
+const LIVE_TICKET_SECONDS = 10 * 60;
 const LESSON_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_TRANSCRIBE_BYTES = 2_500_000;
 const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
+const FLUX_MODEL = "@cf/deepgram/flux";
 
 function bytesToBase64(bytes) {
   let binary = "";
@@ -255,6 +257,66 @@ async function transcribe(request, env, headers) {
   }
 }
 
+async function liveTicket(request, env, headers) {
+  const origin = request.headers.get("origin");
+  if (origin && !headers["Access-Control-Allow-Origin"])
+    return json({ error: "Origin not allowed" }, 403, headers);
+  if (!env.AI || typeof env.AI.run !== "function")
+    return json({ error: "Live transcription service is not configured" }, 503, headers);
+  try {
+    const token = await approvedToken(request, env);
+    if (!token)
+      return json({ error: "Approved account required" }, 403, headers);
+  } catch {
+    return json({ error: "Could not verify account" }, 503, headers);
+  }
+  const path = "/v1/live";
+  const expires = Math.floor(Date.now() / 1000) + LIVE_TICKET_SECONDS;
+  const signature = await sign(path, expires, env.MEDIA_SIGNING_SECRET);
+  const url = new URL(path, request.url);
+  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
+  url.searchParams.set("exp", String(expires));
+  url.searchParams.set("sig", signature);
+  return json({ url: url.toString(), expiresAt: expires }, 200, {
+    ...headers,
+    "Cache-Control": "no-store",
+  });
+}
+
+async function liveStream(request, env, url, headers) {
+  const origin = request.headers.get("origin");
+  if (origin && !headers["Access-Control-Allow-Origin"])
+    return json({ error: "Origin not allowed" }, 403, headers);
+  if ((request.headers.get("upgrade") || "").toLowerCase() !== "websocket")
+    return json({ error: "Expected WebSocket upgrade" }, 426, headers);
+  if (!env.AI || typeof env.AI.run !== "function")
+    return json({ error: "Live transcription service is not configured" }, 503, headers);
+  const expires = Number(url.searchParams.get("exp"));
+  const signature = url.searchParams.get("sig") || "";
+  if (
+    !Number.isSafeInteger(expires) ||
+    expires < Math.floor(Date.now() / 1000) ||
+    expires > Math.floor(Date.now() / 1000) + LIVE_TICKET_SECONDS ||
+    !(await validSignature("/v1/live", expires, signature, env.MEDIA_SIGNING_SECRET))
+  )
+    return json({ error: "Live ticket expired or invalid" }, 403, headers);
+
+  try {
+    return await env.AI.run(
+      FLUX_MODEL,
+      {
+        encoding: "linear16",
+        sample_rate: "16000",
+        eot_threshold: "0.8",
+        eot_timeout_ms: "2500",
+      },
+      { websocket: true },
+    );
+  } catch {
+    return json({ error: "Live transcription unavailable" }, 503, headers);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -268,6 +330,14 @@ export default {
     if (url.pathname === "/v1/transcribe") {
       if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, headers);
       return transcribe(request, env, headers);
+    }
+    if (url.pathname === "/v1/live-ticket") {
+      if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, headers);
+      return liveTicket(request, env, headers);
+    }
+    if (url.pathname === "/v1/live") {
+      if (request.method !== "GET") return json({ error: "Method not allowed" }, 405, headers);
+      return liveStream(request, env, url, headers);
     }
     if (url.pathname.startsWith("/v1/audio/")) {
       if (request.method !== "GET" && request.method !== "HEAD")

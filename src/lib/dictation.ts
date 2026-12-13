@@ -49,6 +49,17 @@ export function supportsAudioRecording(): boolean {
   );
 }
 
+export function supportsLiveStreaming(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined")
+    return false;
+  const w = window as unknown as Record<string, unknown>;
+  return (
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof WebSocket !== "undefined" &&
+    Boolean(w.AudioContext || w.webkitAudioContext)
+  );
+}
+
 export function pickRecorderMimeType(): string {
   if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported)
     return "";
@@ -58,7 +69,12 @@ export function pickRecorderMimeType(): string {
     !/Chrome|CriOS|FxiOS|Edg/i.test(navigator.userAgent);
   const candidates = isApple
     ? ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"]
-    : ["audio/webm;codecs=opus", "audio/mp4", "audio/webm", "audio/ogg;codecs=opus"];
+    : [
+        "audio/webm;codecs=opus",
+        "audio/mp4",
+        "audio/webm",
+        "audio/ogg;codecs=opus",
+      ];
   return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || "";
 }
 
@@ -75,6 +91,45 @@ export function setIOSAudioSession(
   } catch {
     // Ignore on browsers without Safari AudioSession API.
   }
+}
+
+/**
+ * Downsamples Float32 PCM audio from any device sample rate (e.g. 48kHz / 44.1kHz on iPhone)
+ * to 16kHz signed 16-bit little-endian PCM (linear16) for Deepgram Flux.
+ */
+export function downsampleToInt16(
+  input: Float32Array,
+  inputRate: number,
+  targetRate = 16000,
+): Int16Array {
+  if (!input.length) return new Int16Array(0);
+  if (inputRate <= targetRate) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const s = Math.max(-1, Math.min(1, input[i]));
+      out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+    }
+    return out;
+  }
+  const ratio = inputRate / targetRate;
+  const outputLength = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Int16Array(outputLength);
+  let offsetInput = 0;
+  for (let i = 0; i < outputLength; i++) {
+    const nextOffset = Math.min(input.length, Math.round((i + 1) * ratio));
+    let accum = 0;
+    let count = 0;
+    for (let j = offsetInput; j < nextOffset; j++) {
+      accum += input[j];
+      count++;
+    }
+    const sample = count > 0 ? accum / count : 0;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    out[i] =
+      clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    offsetInput = nextOffset;
+  }
+  return out;
 }
 
 export function extractSpeechTranscript(
@@ -117,7 +172,6 @@ type ControllerCallbacks = {
 
 /**
  * Browser Web Speech API fallback (used in local dev preview or if server transcription is unavailable).
- * Includes a silent-hang watchdog for iOS Safari's AVAudioSession quirk.
  */
 export class DictationController {
   private readonly getCtor: () => SpeechRecognitionCtor | null;
@@ -205,7 +259,6 @@ export class DictationController {
       if (this.phase === "starting") {
         this.setPhase("listening");
       }
-      // iOS Safari silent-hang watchdog: if listening for 7s with zero results, abort cleanly.
       if (this.listenWatchdog !== null) clearTimeout(this.listenWatchdog);
       this.listenWatchdog = setTimeout(() => {
         if (
@@ -395,6 +448,462 @@ export class DictationController {
   }
 }
 
+export type FluxTurnMessage = {
+  type?: string;
+  event?: string;
+  turn_index?: number;
+  transcript?: string;
+  end_of_turn_confidence?: number;
+};
+
+export type LiveFluxCallbacks = {
+  onPhase: (phase: MicPhase) => void;
+  onTranscript: (text: string) => void;
+  onError: (message: string) => void;
+  onLevel?: (level: number) => void;
+  onElapsed?: (seconds: number) => void;
+  /** Return true if the current transcript already passes >80% so EndOfTurn stops immediately with zero grace wait. */
+  shouldAutoStopImmediately?: (transcript: string) => boolean;
+  /** Called if live WebSocket fails or hits quota so caller can fall back to Whisper seamlessly. */
+  onFallback?: (reason: string) => void;
+};
+
+/**
+ * Real-time live speech-to-text over Cloudflare Workers AI (@cf/deepgram/flux) WebSocket.
+ * Streams 16kHz linear16 PCM from the mic, displays words live while speaking,
+ * and auto-stops hands-free on EndOfTurn without requiring a manual Stop tap.
+ */
+export class LiveFluxDictation {
+  private readonly callbacks: LiveFluxCallbacks;
+  private readonly getWsUrl: () => Promise<string>;
+  private readonly maxDurationMs: number;
+  private generation = 0;
+  private phase: MicPhase = "idle";
+  private ws: WebSocket | null = null;
+  private stream: MediaStream | null = null;
+  private audioCtx: AudioContext | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private processorNode: ScriptProcessorNode | null = null;
+  private silentGain: GainNode | null = null;
+  private completedTurns: string[] = [];
+  private committedTurnIndices = new Set<number>();
+  private latestTranscript = "";
+  private startedAt = 0;
+  private elapsedTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private noSpeechTimer: ReturnType<typeof setTimeout> | null = null;
+  private eotGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    callbacks: LiveFluxCallbacks,
+    getWsUrl: () => Promise<string>,
+    maxDurationMs = 25000,
+  ) {
+    this.callbacks = callbacks;
+    this.getWsUrl = getWsUrl;
+    this.maxDurationMs = maxDurationMs;
+  }
+
+  getPhase(): MicPhase {
+    return this.phase;
+  }
+
+  private setPhase(next: MicPhase) {
+    this.phase = next;
+    this.callbacks.onPhase(next);
+  }
+
+  private clearTimers() {
+    if (this.elapsedTimer !== null) {
+      clearInterval(this.elapsedTimer);
+      this.elapsedTimer = null;
+    }
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (this.noSpeechTimer !== null) {
+      clearTimeout(this.noSpeechTimer);
+      this.noSpeechTimer = null;
+    }
+    if (this.eotGraceTimer !== null) {
+      clearTimeout(this.eotGraceTimer);
+      this.eotGraceTimer = null;
+    }
+    if (this.maxTimer !== null) {
+      clearTimeout(this.maxTimer);
+      this.maxTimer = null;
+    }
+  }
+
+  private teardown() {
+    this.clearTimers();
+    if (this.processorNode) {
+      this.processorNode.onaudioprocess = null;
+      try {
+        this.processorNode.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.processorNode = null;
+    }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.sourceNode = null;
+    }
+    if (this.silentGain) {
+      try {
+        this.silentGain.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.silentGain = null;
+    }
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          /* ignore */
+        }
+      });
+      this.stream = null;
+    }
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      try {
+        if (
+          sock.readyState === WebSocket.OPEN ||
+          sock.readyState === WebSocket.CONNECTING
+        ) {
+          sock.close(1000, "done");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    this.callbacks.onLevel?.(0);
+    this.callbacks.onElapsed?.(0);
+  }
+
+  async start(): Promise<boolean> {
+    if (!supportsLiveStreaming()) {
+      this.callbacks.onFallback?.("Live streaming is not supported in this browser.");
+      return false;
+    }
+
+    this.cancel();
+    const gen = ++this.generation;
+    this.completedTurns = [];
+    this.committedTurnIndices.clear();
+    this.latestTranscript = "";
+    this.callbacks.onError("");
+    this.callbacks.onLevel?.(0);
+    this.callbacks.onElapsed?.(0);
+    this.setPhase("starting");
+
+    // Create AudioContext synchronously inside user gesture so iOS Safari unlocks it immediately.
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) {
+      this.setPhase("idle");
+      this.callbacks.onFallback?.("AudioContext unavailable");
+      return false;
+    }
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx({ sampleRate: 16000 });
+    } catch {
+      ctx = new AudioCtx();
+    }
+    this.audioCtx = ctx;
+    void ctx.resume().catch(() => {});
+
+    // Fetch signed WebSocket URL and open microphone in parallel for minimum latency.
+    const [wsUrlResult, streamResult] = await Promise.allSettled([
+      this.getWsUrl(),
+      navigator.mediaDevices
+        .getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
+        .catch((firstErr) => {
+          const name = (firstErr as { name?: string })?.name || "";
+          if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+            throw firstErr;
+          }
+          return navigator.mediaDevices.getUserMedia({ audio: true });
+        }),
+    ]);
+
+    if (this.generation !== gen) {
+      if (streamResult.status === "fulfilled") {
+        streamResult.value.getTracks().forEach((t) => t.stop());
+      }
+      this.teardown();
+      return false;
+    }
+
+    if (streamResult.status === "rejected") {
+      this.teardown();
+      this.setPhase("idle");
+      const name = (streamResult.reason as { name?: string })?.name || "";
+      this.callbacks.onError(
+        micErrorMessage(
+          name === "NotAllowedError" || name === "PermissionDeniedError"
+            ? "not-allowed"
+            : "audio-capture",
+        ),
+      );
+      return false;
+    }
+
+    this.stream = streamResult.value;
+
+    if (wsUrlResult.status === "rejected" || !wsUrlResult.value) {
+      this.teardown();
+      this.setPhase("idle");
+      this.callbacks.onFallback?.(
+        (wsUrlResult.status === "rejected"
+          ? (wsUrlResult.reason as Error)?.message
+          : "") || "Could not prepare live stream.",
+      );
+      return false;
+    }
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrlResult.value);
+      ws.binaryType = "arraybuffer";
+    } catch {
+      this.teardown();
+      this.setPhase("idle");
+      this.callbacks.onFallback?.("Could not open live WebSocket.");
+      return false;
+    }
+    this.ws = ws;
+
+    let opened = false;
+    this.connectTimer = setTimeout(() => {
+      if (this.generation === gen && !opened) {
+        this.teardown();
+        this.setPhase("idle");
+        this.callbacks.onFallback?.("Live connection timed out.");
+      }
+    }, 5000);
+
+    ws.onopen = () => {
+      if (this.generation !== gen || !this.stream || !this.audioCtx) return;
+      opened = true;
+      if (this.connectTimer !== null) {
+        clearTimeout(this.connectTimer);
+        this.connectTimer = null;
+      }
+
+      void this.audioCtx.resume().catch(() => {});
+      const source = this.audioCtx.createMediaStreamSource(this.stream);
+      const processor = this.audioCtx.createScriptProcessor(2048, 1, 1);
+      const silent = this.audioCtx.createGain();
+      silent.gain.value = 0;
+
+      this.sourceNode = source;
+      this.processorNode = processor;
+      this.silentGain = silent;
+
+      // Buffer ~80ms (1280 samples @ 16kHz = 2560 bytes) chunks for smooth Flux recognition.
+      let pending: number[] = [];
+      const CHUNK_SAMPLES = 1280;
+
+      processor.onaudioprocess = (event) => {
+        if (this.generation !== gen || ws.readyState !== WebSocket.OPEN) return;
+        const input = event.inputBuffer.getChannelData(0);
+        let peak = 0;
+        for (let i = 0; i < input.length; i++) {
+          const v = Math.abs(input[i]);
+          if (v > peak) peak = v;
+        }
+        this.callbacks.onLevel?.(Math.min(1, peak * 2.8));
+
+        const pcm = downsampleToInt16(input, this.audioCtx!.sampleRate, 16000);
+        for (let i = 0; i < pcm.length; i++) pending.push(pcm[i]);
+        while (pending.length >= CHUNK_SAMPLES) {
+          const slice = Int16Array.from(pending.splice(0, CHUNK_SAMPLES));
+          try {
+            ws.send(slice.buffer);
+          } catch {
+            /* ignore closed socket */
+          }
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(silent);
+      silent.connect(this.audioCtx.destination);
+
+      this.startedAt = Date.now();
+      this.setPhase("listening");
+
+      this.elapsedTimer = setInterval(() => {
+        if (this.generation !== gen) return;
+        this.callbacks.onElapsed?.(
+          Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
+        );
+      }, 250);
+
+      // Auto-stop if learner stays completely silent for 8s without saying anything.
+      this.noSpeechTimer = setTimeout(() => {
+        if (
+          this.generation === gen &&
+          this.phase === "listening" &&
+          !this.latestTranscript
+        ) {
+          this.teardown();
+          this.setPhase("idle");
+          this.callbacks.onError(micErrorMessage("no-speech"));
+        }
+      }, 8000);
+
+      this.maxTimer = setTimeout(() => {
+        if (this.generation === gen && this.phase === "listening") {
+          this.finish();
+        }
+      }, this.maxDurationMs);
+    };
+
+    ws.onmessage = (event) => {
+      if (this.generation !== gen || typeof event.data !== "string") return;
+      let msg: FluxTurnMessage;
+      try {
+        msg = JSON.parse(event.data) as FluxTurnMessage;
+      } catch {
+        return;
+      }
+      if (msg.type === "Error") {
+        const hadText = Boolean(this.latestTranscript);
+        this.teardown();
+        this.setPhase("idle");
+        if (!hadText) {
+          this.callbacks.onFallback?.("Live speech service error.");
+        }
+        return;
+      }
+      if (msg.type !== "TurnInfo") return;
+
+      const turnText = (msg.transcript || "").trim();
+      const turnIdx =
+        typeof msg.turn_index === "number" ? msg.turn_index : -1;
+
+      if (msg.event === "StartOfTurn" || msg.event === "TurnResumed") {
+        if (this.eotGraceTimer !== null) {
+          clearTimeout(this.eotGraceTimer);
+          this.eotGraceTimer = null;
+        }
+      }
+
+      if (turnText) {
+        if (this.noSpeechTimer !== null) {
+          clearTimeout(this.noSpeechTimer);
+          this.noSpeechTimer = null;
+        }
+        const combined = this.committedTurnIndices.has(turnIdx)
+          ? this.completedTurns.join(" ").trim()
+          : [...this.completedTurns, turnText].filter(Boolean).join(" ").trim();
+        this.latestTranscript = combined;
+        this.callbacks.onTranscript(combined);
+      }
+
+      if (msg.event === "EndOfTurn" && turnText) {
+        if (turnIdx < 0 || !this.committedTurnIndices.has(turnIdx)) {
+          if (turnIdx >= 0) this.committedTurnIndices.add(turnIdx);
+          this.completedTurns.push(turnText);
+        }
+        const full = this.completedTurns.join(" ").trim();
+        this.latestTranscript = full;
+        this.callbacks.onTranscript(full);
+
+        // If already passed (>80%), stop immediately! Otherwise allow a brief 1.1s grace window
+        // in case the learner paused mid-line between two sentences.
+        if (this.callbacks.shouldAutoStopImmediately?.(full)) {
+          this.finish();
+        } else {
+          if (this.eotGraceTimer !== null) clearTimeout(this.eotGraceTimer);
+          this.eotGraceTimer = setTimeout(() => {
+            if (this.generation === gen && this.phase === "listening") {
+              this.finish();
+            }
+          }, 1100);
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.generation !== gen) return;
+      const hadText = Boolean(this.latestTranscript);
+      this.teardown();
+      this.setPhase("idle");
+      if (!hadText) {
+        this.callbacks.onFallback?.("Live connection interrupted.");
+      }
+    };
+
+    ws.onclose = () => {
+      if (this.generation !== gen) return;
+      const hadText = Boolean(this.latestTranscript);
+      const wasStarting = !opened;
+      this.teardown();
+      this.setPhase("idle");
+      if (wasStarting && !hadText) {
+        this.callbacks.onFallback?.("Live connection closed before starting.");
+      }
+    };
+
+    return true;
+  }
+
+  /**
+   * Finishes the live stream cleanly, keeping whatever transcript was already received.
+   */
+  finish() {
+    this.generation++;
+    this.teardown();
+    this.setPhase("idle");
+  }
+
+  /**
+   * Cancels the live stream immediately and discards any future frames.
+   */
+  cancel() {
+    this.generation++;
+    this.teardown();
+    if (this.phase !== "idle") {
+      this.setPhase("idle");
+    }
+  }
+
+  dispose() {
+    this.cancel();
+  }
+}
+
 export type RecorderCallbacks = {
   onPhase: (phase: MicPhase) => void;
   onTranscript: (text: string) => void;
@@ -413,14 +922,14 @@ export class TranscribeUnavailableError extends Error {
 }
 
 /**
- * iOS-proof MediaRecorder dictation controller backed by Cloudflare Workers AI Whisper.
- * Bypasses WebKit's broken webkitSpeechRecognition AVAudioSession lockup so Attempt 1, 2, 3...
- * work identically every single time on iPhone Safari, Home Screen PWA, and desktop.
+ * Fallback MediaRecorder dictation controller backed by Cloudflare Workers AI Whisper,
+ * now ALSO enhanced with automatic VAD silence detection (~1.35s) for hands-free auto-stop!
  */
 export class AudioDictationRecorder {
   private readonly callbacks: RecorderCallbacks;
   private readonly transcribe: TranscribeFn;
   private readonly maxDurationMs: number;
+  private readonly silenceAutoStopMs: number;
   private generation = 0;
   private phase: MicPhase = "idle";
   private recorder: MediaRecorder | null = null;
@@ -436,10 +945,12 @@ export class AudioDictationRecorder {
     callbacks: RecorderCallbacks,
     transcribe: TranscribeFn,
     maxDurationMs = 25000,
+    silenceAutoStopMs = 1350,
   ) {
     this.callbacks = callbacks;
     this.transcribe = transcribe;
     this.maxDurationMs = maxDurationMs;
+    this.silenceAutoStopMs = silenceAutoStopMs;
   }
 
   getPhase(): MicPhase {
@@ -485,7 +996,6 @@ export class AudioDictationRecorder {
       return false;
     }
 
-    // Ensure any previous attempt is cleanly torn down
     this.cancel();
     const gen = ++this.generation;
     this.callbacks.onError("");
@@ -572,7 +1082,7 @@ export class AudioDictationRecorder {
       );
     };
 
-    // Start live mic amplitude meter so the user immediately sees the mic hearing them
+    // Live mic meter + adaptive VAD silence auto-stop
     try {
       const AudioCtx =
         window.AudioContext ||
@@ -586,22 +1096,55 @@ export class AudioDictationRecorder {
         analyser.fftSize = 256;
         source.connect(analyser);
         const buffer = new Uint8Array(analyser.fftSize);
+        let noiseFloor = 0.015;
+        let noiseSamples = 0;
+        let speechTicks = 0;
+        let speechDetected = false;
+        let lastSpeechAt = 0;
+
         this.levelTimer = setInterval(() => {
           if (this.generation !== gen) return;
           analyser.getByteTimeDomainData(buffer);
+          let sumSq = 0;
           let peak = 0;
           for (let i = 0; i < buffer.length; i++) {
-            const dev = Math.abs(buffer[i] - 128) / 128;
-            if (dev > peak) peak = dev;
+            const dev = (buffer[i] - 128) / 128;
+            sumSq += dev * dev;
+            const abs = Math.abs(dev);
+            if (abs > peak) peak = abs;
           }
+          const rms = Math.sqrt(sumSq / buffer.length);
+          const now = Date.now();
           this.callbacks.onLevel?.(Math.min(1, peak * 2.8));
           this.callbacks.onElapsed?.(
-            Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
+            Math.max(0, Math.floor((now - this.startedAt) / 1000)),
           );
-        }, 90);
+
+          if (noiseSamples < 4) {
+            noiseFloor =
+              noiseSamples === 0 ? rms : noiseFloor * 0.6 + rms * 0.4;
+            noiseSamples++;
+            return;
+          }
+
+          const voiceThreshold = Math.max(0.025, noiseFloor * 2.3);
+          if (rms >= voiceThreshold) {
+            speechTicks++;
+            lastSpeechAt = now;
+            if (speechTicks >= 2) speechDetected = true;
+          } else if (
+            speechDetected &&
+            this.silenceAutoStopMs > 0 &&
+            now - lastSpeechAt >= this.silenceAutoStopMs
+          ) {
+            void this.finish();
+          } else if (!speechDetected && now - this.startedAt >= 7500) {
+            this.cancel();
+            this.callbacks.onError(micErrorMessage("no-speech"));
+          }
+        }, 80);
       }
     } catch {
-      // Meter is purely visual; still update elapsed timer even without Web Audio.
       this.levelTimer = setInterval(() => {
         if (this.generation !== gen) return;
         this.callbacks.onElapsed?.(
@@ -612,7 +1155,6 @@ export class AudioDictationRecorder {
 
     this.startedAt = Date.now();
     try {
-      // Do NOT pass a tiny timeslice on iOS Safari — single complete MP4 container is safest.
       recorder.start();
     } catch {
       this.recorder = null;
@@ -674,7 +1216,7 @@ export class AudioDictationRecorder {
     if (elapsedMs < 300 || blob.size < 400) {
       this.setPhase("idle");
       this.callbacks.onError(
-        "Recording was too short. Tap Speak, say the full sentence, then tap Stop.",
+        "Recording was too short. Tap Speak, say the full sentence, then pause.",
       );
       return;
     }
