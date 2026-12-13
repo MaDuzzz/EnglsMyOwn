@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AudioDictationRecorder,
   DictationController,
   extractSpeechTranscript,
   type MicPhase,
@@ -194,5 +195,99 @@ describe("DictationController multi-attempt lifecycle", () => {
         ],
       }),
     ).toBe("I saw that too");
+  });
+});
+
+describe("AudioDictationRecorder (MediaRecorder + Whisper)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("records, transcribes, releases mic tracks, clears, and works identically on attempt 2", async () => {
+    let stopCalls = 0;
+    const fakeStream = {
+      getTracks: () => [
+        {
+          stop: () => {
+            stopCalls++;
+          },
+        },
+      ],
+    } as unknown as MediaStream;
+
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      mimeType = "audio/mp4";
+      state = "inactive";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({
+          data: new Blob([new Uint8Array(1024)], { type: "audio/mp4" }),
+        });
+        this.onstop?.();
+      }
+    }
+
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("navigator", {
+      userAgent: "iPhone Safari",
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => fakeStream),
+      },
+    });
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+
+    let attempt = 0;
+    const transcripts: string[] = [];
+    const errors: string[] = [];
+    const phases: MicPhase[] = [];
+
+    const recorder = new AudioDictationRecorder(
+      {
+        onPhase: (p) => phases.push(p),
+        onTranscript: (t) => transcripts.push(t),
+        onError: (e) => errors.push(e),
+      },
+      async () => {
+        attempt++;
+        return attempt === 1
+          ? "First attempt transcript"
+          : "Second attempt transcript after clear";
+      },
+    );
+
+    vi.useFakeTimers();
+
+    // Attempt 1
+    expect(await recorder.start()).toBe(true);
+    expect(recorder.getPhase()).toBe("listening");
+    vi.advanceTimersByTime(1500);
+    await recorder.finish();
+    expect(recorder.getPhase()).toBe("idle");
+    expect(stopCalls).toBe(1);
+    expect(transcripts).toEqual(["First attempt transcript"]);
+
+    // Clear
+    recorder.cancel();
+
+    // Attempt 2
+    expect(await recorder.start()).toBe(true);
+    expect(recorder.getPhase()).toBe("listening");
+    vi.advanceTimersByTime(1500);
+    await recorder.finish();
+    expect(recorder.getPhase()).toBe("idle");
+    expect(stopCalls).toBe(2);
+    expect(transcripts).toEqual([
+      "First attempt transcript",
+      "Second attempt transcript after clear",
+    ]);
+    expect(errors.filter(Boolean)).toEqual([]);
   });
 });

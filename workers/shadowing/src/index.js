@@ -1,6 +1,17 @@
 const REPEATS = new Set([1, 3, 5, 7]);
 const TICKET_SECONDS = 60 * 60;
 const LESSON_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MAX_TRANSCRIBE_BYTES = 2_500_000;
+const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
 
 function json(data, status, headers) {
   return new Response(JSON.stringify(data), {
@@ -202,6 +213,48 @@ async function audio(request, env, url, headers) {
   });
 }
 
+async function transcribe(request, env, headers) {
+  const origin = request.headers.get("origin");
+  if (origin && !headers["Access-Control-Allow-Origin"])
+    return json({ error: "Origin not allowed" }, 403, headers);
+  if (!env.AI || typeof env.AI.run !== "function")
+    return json({ error: "Transcription service is not configured" }, 503, headers);
+  try {
+    const token = await approvedToken(request, env);
+    if (!token)
+      return json({ error: "Approved account required" }, 403, headers);
+  } catch {
+    return json({ error: "Could not verify account" }, 503, headers);
+  }
+  const declared = Number(request.headers.get("content-length") || "0");
+  if (declared > MAX_TRANSCRIBE_BYTES)
+    return json({ error: "Recording is too long. Keep each sentence under 25 seconds." }, 413, headers);
+  let bytes;
+  try {
+    bytes = new Uint8Array(await request.arrayBuffer());
+  } catch {
+    return json({ error: "Could not read audio recording" }, 400, headers);
+  }
+  if (!bytes.length)
+    return json({ error: "Empty audio recording" }, 400, headers);
+  if (bytes.length > MAX_TRANSCRIBE_BYTES)
+    return json({ error: "Recording is too long. Keep each sentence under 25 seconds." }, 413, headers);
+  try {
+    const result = await env.AI.run(WHISPER_MODEL, {
+      audio: bytesToBase64(bytes),
+      language: "en",
+      task: "transcribe",
+    });
+    const text = typeof result?.text === "string" ? result.text.trim() : "";
+    return json({ text }, 200, {
+      ...headers,
+      "Cache-Control": "no-store",
+    });
+  } catch {
+    return json({ error: "Speech transcription failed. Please try speaking again." }, 502, headers);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -211,6 +264,10 @@ export default {
     if (url.pathname === "/v1/tickets") {
       if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, headers);
       return ticket(request, env, headers);
+    }
+    if (url.pathname === "/v1/transcribe") {
+      if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, headers);
+      return transcribe(request, env, headers);
     }
     if (url.pathname.startsWith("/v1/audio/")) {
       if (request.method !== "GET" && request.method !== "HEAD")

@@ -23,7 +23,12 @@ export type SpeechRecognitionLike = {
 
 export type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
-export type MicPhase = "idle" | "starting" | "listening" | "stopping";
+export type MicPhase =
+  | "idle"
+  | "starting"
+  | "listening"
+  | "stopping"
+  | "transcribing";
 
 export function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === "undefined") return null;
@@ -33,6 +38,28 @@ export function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
     (w.webkitSpeechRecognition as SpeechRecognitionCtor | undefined) ||
     null
   );
+}
+
+export function supportsAudioRecording(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== "undefined"
+  );
+}
+
+export function pickRecorderMimeType(): string {
+  if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported)
+    return "";
+  const isApple =
+    typeof navigator !== "undefined" &&
+    /iPad|iPhone|iPod|Macintosh/i.test(navigator.userAgent) &&
+    !/Chrome|CriOS|FxiOS|Edg/i.test(navigator.userAgent);
+  const candidates = isApple
+    ? ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"]
+    : ["audio/webm;codecs=opus", "audio/mp4", "audio/webm", "audio/ogg;codecs=opus"];
+  return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || "";
 }
 
 export function setIOSAudioSession(
@@ -58,10 +85,7 @@ export function extractSpeechTranscript(
     const piece = event.results[i]?.[0]?.transcript?.trim();
     if (!piece) continue;
     const soFar = parts.join(" ");
-    if (
-      soFar &&
-      piece.toLowerCase().startsWith(soFar.toLowerCase())
-    ) {
+    if (soFar && piece.toLowerCase().startsWith(soFar.toLowerCase())) {
       parts.length = 0;
     }
     parts.push(piece);
@@ -71,7 +95,7 @@ export function extractSpeechTranscript(
 
 export function micErrorMessage(code: string): string {
   if (code === "not-allowed" || code === "service-not-allowed") {
-    return "Microphone or Speech Recognition permission is blocked. Allow microphone in Safari settings, or tap the text box below and use your iPhone keyboard 🎙 Dictation.";
+    return "Microphone permission is blocked. Allow microphone in Safari settings, or tap the text box below and use your iPhone keyboard 🎙 Dictation.";
   }
   if (code === "audio-capture") {
     return "No microphone was detected or another app is using it. Try again or use your keyboard 🎙 Dictation.";
@@ -91,13 +115,19 @@ type ControllerCallbacks = {
   onError: (message: string) => void;
 };
 
+/**
+ * Browser Web Speech API fallback (used in local dev preview or if server transcription is unavailable).
+ * Includes a silent-hang watchdog for iOS Safari's AVAudioSession quirk.
+ */
 export class DictationController {
   private readonly getCtor: () => SpeechRecognitionCtor | null;
   private readonly callbacks: ControllerCallbacks;
   private active: SpeechRecognitionLike | null = null;
   private generation = 0;
   private phase: MicPhase = "idle";
+  private receivedResult = false;
   private startWatchdog: ReturnType<typeof setTimeout> | null = null;
+  private listenWatchdog: ReturnType<typeof setTimeout> | null = null;
   private stopWatchdog: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -122,15 +152,16 @@ export class DictationController {
       clearTimeout(this.startWatchdog);
       this.startWatchdog = null;
     }
+    if (this.listenWatchdog !== null) {
+      clearTimeout(this.listenWatchdog);
+      this.listenWatchdog = null;
+    }
     if (this.stopWatchdog !== null) {
       clearTimeout(this.stopWatchdog);
       this.stopWatchdog = null;
     }
   }
 
-  /**
-   * Starts a fresh recognition session synchronously (required for iOS Safari user gesture).
-   */
   start(lang = "en-US"): boolean {
     const Ctor = this.getCtor();
     if (!Ctor) {
@@ -140,12 +171,12 @@ export class DictationController {
       return false;
     }
 
-    // If an old session is still hanging around, detach it quietly before starting fresh.
     if (this.active) {
       this.forceDetachActive(false);
     }
 
     const gen = ++this.generation;
+    this.receivedResult = false;
     this.clearWatchdogs();
     this.callbacks.onError("");
 
@@ -174,6 +205,20 @@ export class DictationController {
       if (this.phase === "starting") {
         this.setPhase("listening");
       }
+      // iOS Safari silent-hang watchdog: if listening for 7s with zero results, abort cleanly.
+      if (this.listenWatchdog !== null) clearTimeout(this.listenWatchdog);
+      this.listenWatchdog = setTimeout(() => {
+        if (
+          this.generation === gen &&
+          this.phase === "listening" &&
+          !this.receivedResult
+        ) {
+          this.forceDetachActive(true);
+          this.callbacks.onError(
+            "Safari stopped sending microphone audio. Tap Speak again or tap the text box to use your keyboard 🎙 Dictation.",
+          );
+        }
+      }, 7000);
     };
 
     recognition.onspeechstart = () => {
@@ -189,9 +234,14 @@ export class DictationController {
 
     recognition.onresult = (event) => {
       if (this.generation !== gen) return;
+      this.receivedResult = true;
       if (this.startWatchdog !== null) {
         clearTimeout(this.startWatchdog);
         this.startWatchdog = null;
+      }
+      if (this.listenWatchdog !== null) {
+        clearTimeout(this.listenWatchdog);
+        this.listenWatchdog = null;
       }
       if (this.phase === "starting") {
         this.setPhase("listening");
@@ -244,7 +294,6 @@ export class DictationController {
       return false;
     }
 
-    // Watchdog: if iOS Safari never fires onstart/onresult/onerror/onend, recover instead of hanging.
     this.startWatchdog = setTimeout(() => {
       if (this.generation === gen && this.phase === "starting") {
         this.cancel();
@@ -257,9 +306,6 @@ export class DictationController {
     return true;
   }
 
-  /**
-   * Stops listening while keeping onresult alive so Safari can flush the final transcript.
-   */
   finish() {
     const rec = this.active;
     if (!rec) {
@@ -270,6 +316,10 @@ export class DictationController {
     if (this.startWatchdog !== null) {
       clearTimeout(this.startWatchdog);
       this.startWatchdog = null;
+    }
+    if (this.listenWatchdog !== null) {
+      clearTimeout(this.listenWatchdog);
+      this.listenWatchdog = null;
     }
     const gen = this.generation;
     this.setPhase("stopping");
@@ -286,11 +336,6 @@ export class DictationController {
     }, 1500);
   }
 
-  /**
-   * Cancels the current session gracefully (used on Clear, line change, or focusing keyboard dictation).
-   * Increments generation so late results are ignored, and calls stop() rather than abort() so iOS
-   * WebKit's SFSpeechRecognizer tears down cleanly and allows immediate subsequent attempts.
-   */
   cancel() {
     this.generation++;
     this.clearWatchdogs();
@@ -299,7 +344,6 @@ export class DictationController {
       this.setPhase("idle");
       return;
     }
-    // Keep onend wired so we know when native teardown finishes; detach onresult/onerror.
     rec.onstart = null;
     rec.onspeechstart = null;
     rec.onresult = null;
@@ -322,9 +366,6 @@ export class DictationController {
     }, 600);
   }
 
-  /**
-   * Hard cleanup on component unmount.
-   */
   dispose() {
     this.generation++;
     this.clearWatchdogs();
@@ -341,15 +382,351 @@ export class DictationController {
       rec.onerror = null;
       rec.onend = null;
       try {
-        rec.stop();
+        rec.abort?.();
       } catch {
         try {
-          rec.abort?.();
+          rec.stop();
         } catch {
           /* ignore */
         }
       }
     }
     if (emitIdle) this.setPhase("idle");
+  }
+}
+
+export type RecorderCallbacks = {
+  onPhase: (phase: MicPhase) => void;
+  onTranscript: (text: string) => void;
+  onError: (message: string) => void;
+  onLevel?: (level: number) => void;
+  onElapsed?: (seconds: number) => void;
+};
+
+export type TranscribeFn = (blob: Blob, mimeType: string) => Promise<string>;
+
+export class TranscribeUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TranscribeUnavailableError";
+  }
+}
+
+/**
+ * iOS-proof MediaRecorder dictation controller backed by Cloudflare Workers AI Whisper.
+ * Bypasses WebKit's broken webkitSpeechRecognition AVAudioSession lockup so Attempt 1, 2, 3...
+ * work identically every single time on iPhone Safari, Home Screen PWA, and desktop.
+ */
+export class AudioDictationRecorder {
+  private readonly callbacks: RecorderCallbacks;
+  private readonly transcribe: TranscribeFn;
+  private readonly maxDurationMs: number;
+  private generation = 0;
+  private phase: MicPhase = "idle";
+  private recorder: MediaRecorder | null = null;
+  private stream: MediaStream | null = null;
+  private chunks: Blob[] = [];
+  private mimeType = "";
+  private startedAt = 0;
+  private levelTimer: ReturnType<typeof setInterval> | null = null;
+  private maxTimer: ReturnType<typeof setTimeout> | null = null;
+  private meterContext: AudioContext | null = null;
+
+  constructor(
+    callbacks: RecorderCallbacks,
+    transcribe: TranscribeFn,
+    maxDurationMs = 25000,
+  ) {
+    this.callbacks = callbacks;
+    this.transcribe = transcribe;
+    this.maxDurationMs = maxDurationMs;
+  }
+
+  getPhase(): MicPhase {
+    return this.phase;
+  }
+
+  private setPhase(next: MicPhase) {
+    this.phase = next;
+    this.callbacks.onPhase(next);
+  }
+
+  private releaseHardware() {
+    if (this.levelTimer !== null) {
+      clearInterval(this.levelTimer);
+      this.levelTimer = null;
+    }
+    if (this.maxTimer !== null) {
+      clearTimeout(this.maxTimer);
+      this.maxTimer = null;
+    }
+    if (this.meterContext) {
+      void this.meterContext.close().catch(() => {});
+      this.meterContext = null;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          /* ignore */
+        }
+      });
+      this.stream = null;
+    }
+    this.callbacks.onLevel?.(0);
+  }
+
+  async start(): Promise<boolean> {
+    if (!supportsAudioRecording()) {
+      this.callbacks.onError(
+        "Audio recording is not supported in this browser. Tap the text box and use your keyboard 🎙 Dictation.",
+      );
+      return false;
+    }
+
+    // Ensure any previous attempt is cleanly torn down
+    this.cancel();
+    const gen = ++this.generation;
+    this.callbacks.onError("");
+    this.callbacks.onElapsed?.(0);
+    this.callbacks.onLevel?.(0);
+    this.setPhase("starting");
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch (firstErr) {
+      const name = (firstErr as { name?: string })?.name || "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        if (this.generation === gen) {
+          this.setPhase("idle");
+          this.callbacks.onError(micErrorMessage("not-allowed"));
+        }
+        return false;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        if (this.generation === gen) {
+          this.setPhase("idle");
+          const code =
+            (err as { name?: string })?.name === "NotAllowedError"
+              ? "not-allowed"
+              : "audio-capture";
+          this.callbacks.onError(micErrorMessage(code));
+        }
+        return false;
+      }
+    }
+
+    if (this.generation !== gen) {
+      stream.getTracks().forEach((track) => track.stop());
+      return false;
+    }
+
+    this.stream = stream;
+    this.chunks = [];
+    const chosenType = pickRecorderMimeType();
+    let recorder: MediaRecorder;
+    try {
+      recorder = chosenType
+        ? new MediaRecorder(stream, { mimeType: chosenType })
+        : new MediaRecorder(stream);
+    } catch {
+      try {
+        recorder = new MediaRecorder(stream);
+      } catch {
+        this.releaseHardware();
+        this.setPhase("idle");
+        this.callbacks.onError(
+          "Could not start microphone recorder. Tap the text box and use your keyboard 🎙 Dictation.",
+        );
+        return false;
+      }
+    }
+
+    this.mimeType = recorder.mimeType || chosenType || "audio/mp4";
+    this.recorder = recorder;
+
+    recorder.ondataavailable = (event) => {
+      if (this.generation !== gen) return;
+      if (event.data && event.data.size > 0) {
+        this.chunks.push(event.data);
+      }
+    };
+
+    recorder.onerror = () => {
+      if (this.generation !== gen) return;
+      this.recorder = null;
+      this.releaseHardware();
+      this.setPhase("idle");
+      this.callbacks.onError(
+        "Microphone recording stopped unexpectedly. Please tap Speak to try again.",
+      );
+    };
+
+    // Start live mic amplitude meter so the user immediately sees the mic hearing them
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        this.meterContext = ctx;
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const buffer = new Uint8Array(analyser.fftSize);
+        this.levelTimer = setInterval(() => {
+          if (this.generation !== gen) return;
+          analyser.getByteTimeDomainData(buffer);
+          let peak = 0;
+          for (let i = 0; i < buffer.length; i++) {
+            const dev = Math.abs(buffer[i] - 128) / 128;
+            if (dev > peak) peak = dev;
+          }
+          this.callbacks.onLevel?.(Math.min(1, peak * 2.8));
+          this.callbacks.onElapsed?.(
+            Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
+          );
+        }, 90);
+      }
+    } catch {
+      // Meter is purely visual; still update elapsed timer even without Web Audio.
+      this.levelTimer = setInterval(() => {
+        if (this.generation !== gen) return;
+        this.callbacks.onElapsed?.(
+          Math.max(0, Math.floor((Date.now() - this.startedAt) / 1000)),
+        );
+      }, 250);
+    }
+
+    this.startedAt = Date.now();
+    try {
+      // Do NOT pass a tiny timeslice on iOS Safari — single complete MP4 container is safest.
+      recorder.start();
+    } catch {
+      this.recorder = null;
+      this.releaseHardware();
+      this.setPhase("idle");
+      this.callbacks.onError(
+        "Could not start recording. Tap Speak to try again.",
+      );
+      return false;
+    }
+
+    this.setPhase("listening");
+    this.maxTimer = setTimeout(() => {
+      if (this.generation === gen && this.phase === "listening") {
+        void this.finish();
+      }
+    }, this.maxDurationMs);
+
+    return true;
+  }
+
+  async finish(): Promise<void> {
+    const recorder = this.recorder;
+    if (!recorder || this.phase !== "listening") {
+      if (this.phase === "starting") {
+        this.cancel();
+      }
+      return;
+    }
+
+    const gen = this.generation;
+    const elapsedMs = Date.now() - this.startedAt;
+    this.setPhase("stopping");
+
+    const blob = await new Promise<Blob>((resolve) => {
+      const done = () => {
+        const type = this.mimeType || "audio/mp4";
+        resolve(new Blob(this.chunks, { type }));
+      };
+      recorder.onstop = done;
+      try {
+        if (recorder.state !== "inactive") {
+          recorder.stop();
+        } else {
+          done();
+        }
+      } catch {
+        done();
+      }
+    });
+
+    this.recorder = null;
+    this.releaseHardware();
+
+    if (this.generation !== gen) {
+      return;
+    }
+
+    if (elapsedMs < 300 || blob.size < 400) {
+      this.setPhase("idle");
+      this.callbacks.onError(
+        "Recording was too short. Tap Speak, say the full sentence, then tap Stop.",
+      );
+      return;
+    }
+
+    this.setPhase("transcribing");
+    try {
+      const text = (await this.transcribe(blob, this.mimeType)).trim();
+      if (this.generation !== gen) return;
+      this.setPhase("idle");
+      if (!text) {
+        this.callbacks.onError(
+          "No clear English speech was heard. Speak closer to the mic and try again.",
+        );
+        return;
+      }
+      this.callbacks.onTranscript(text);
+    } catch (err) {
+      if (this.generation !== gen) return;
+      this.setPhase("idle");
+      if (err instanceof TranscribeUnavailableError) {
+        throw err;
+      }
+      this.callbacks.onError(
+        (err as Error).message ||
+          "Could not transcribe speech. Please check your connection and try again.",
+      );
+    }
+  }
+
+  cancel() {
+    this.generation++;
+    const recorder = this.recorder;
+    this.recorder = null;
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try {
+        if (recorder.state !== "inactive") recorder.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.chunks = [];
+    this.releaseHardware();
+    this.callbacks.onElapsed?.(0);
+    if (this.phase !== "idle") {
+      this.setPhase("idle");
+    }
+  }
+
+  dispose() {
+    this.cancel();
   }
 }

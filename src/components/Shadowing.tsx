@@ -57,9 +57,12 @@ import {
   stopFeedbackVoice,
 } from "../lib/feedbackAudio";
 import {
+  AudioDictationRecorder,
   DictationController,
+  TranscribeUnavailableError,
   getSpeechRecognitionCtor,
   setIOSAudioSession,
+  supportsAudioRecording,
   type MicPhase,
 } from "../lib/dictation";
 import { Button, Empty, Modal, ProgressBar } from "./ui";
@@ -626,28 +629,83 @@ function ShadowingFlow({
   const lastInputSourceRef = useRef<"mic" | "dom">("dom");
   const [showStep3Meaning, setShowStep3Meaning] = useState(true);
   const [micPhase, setMicPhase] = useState<MicPhase>("idle");
+  const [micLevel, setMicLevel] = useState(0);
+  const [micElapsed, setMicElapsed] = useState(0);
   const [micError, setMicError] = useState("");
+  const [whisperAvailable, setWhisperAvailable] = useState(true);
   const speechSupported = useMemo(
     () => Boolean(getSpeechRecognitionCtor()),
     [],
   );
+  const recordingSupported = useMemo(() => supportsAudioRecording(), []);
+  const useWhisperRecorder =
+    !demo &&
+    Boolean(audioBase) &&
+    Boolean(auth?.currentUser) &&
+    recordingSupported &&
+    whisperAvailable;
+  const canUseMic = useWhisperRecorder || speechSupported;
   const passedSoundPlayedFor = useRef<number | null>(null);
+  const applyMicTranscript = (text: string) => {
+    lastInputSourceRef.current = "mic";
+    spokenTextRef.current = text;
+    setSpokenText(text);
+    if (textareaRef.current && textareaRef.current.value !== text) {
+      textareaRef.current.value = text;
+    }
+  };
   const dictationControllerRef = useRef<DictationController | null>(null);
   if (!dictationControllerRef.current) {
     dictationControllerRef.current = new DictationController({
       onPhase: (phase) => setMicPhase(phase),
-      onTranscript: (text) => {
-        lastInputSourceRef.current = "mic";
-        spokenTextRef.current = text;
-        setSpokenText(text);
-        if (textareaRef.current && textareaRef.current.value !== text) {
-          textareaRef.current.value = text;
-        }
-      },
+      onTranscript: applyMicTranscript,
       onError: (message) => setMicError(message),
     });
   }
+  const audioRecorderRef = useRef<AudioDictationRecorder | null>(null);
+  if (!audioRecorderRef.current) {
+    audioRecorderRef.current = new AudioDictationRecorder(
+      {
+        onPhase: (phase) => setMicPhase(phase),
+        onTranscript: applyMicTranscript,
+        onError: (message) => setMicError(message),
+        onLevel: (level) => setMicLevel(level),
+        onElapsed: (sec) => setMicElapsed(sec),
+      },
+      async (blob, mimeType) => {
+        if (!audioBase || !auth?.currentUser) {
+          throw new TranscribeUnavailableError("Audio service unavailable");
+        }
+        const token = await auth.currentUser.getIdToken();
+        const response = await fetch(`${audioBase}/v1/transcribe`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": mimeType || "audio/mp4",
+          },
+          body: blob,
+        });
+        if (response.status === 404 || response.status === 503) {
+          throw new TranscribeUnavailableError(
+            "Server transcription endpoint is not deployed yet.",
+          );
+        }
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw Error(body.error || "Could not transcribe your voice.");
+        }
+        return typeof body.text === "string" ? body.text : "";
+      },
+    );
+  }
   const listeningMic = micPhase === "starting" || micPhase === "listening";
+
+  function cancelAllMic() {
+    audioRecorderRef.current?.cancel();
+    dictationControllerRef.current?.cancel();
+    setMicLevel(0);
+    setMicElapsed(0);
+  }
 
   function setDictationTextFromDom(next: string) {
     lastInputSourceRef.current = "dom";
@@ -657,7 +715,7 @@ function ShadowingFlow({
 
   function clearDictationInput() {
     textareaRef.current?.blur();
-    dictationControllerRef.current?.cancel();
+    cancelAllMic();
     lastInputSourceRef.current = "dom";
     spokenTextRef.current = "";
     setSpokenText("");
@@ -885,6 +943,7 @@ function ShadowingFlow({
 
   useEffect(() => {
     return () => {
+      audioRecorderRef.current?.dispose();
       dictationControllerRef.current?.dispose();
       setIOSAudioSession("playback");
       audioRef.current?.pause();
@@ -956,7 +1015,7 @@ function ShadowingFlow({
     mode: "step1" | "step2-line" | "step3-line",
     lineId?: number,
   ) {
-    dictationControllerRef.current?.cancel();
+    cancelAllMic();
     const audio = audioRef.current;
     if (!audio || !ready) return;
     setAudioError("");
@@ -1015,7 +1074,7 @@ function ShadowingFlow({
 
   function switchStep(target: FlowStep) {
     if (target > maxStep) return;
-    dictationControllerRef.current?.cancel();
+    cancelAllMic();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     segmentModeRef.current = null;
@@ -1039,7 +1098,7 @@ function ShadowingFlow({
 
   function unlockAndGo(target: FlowStep) {
     setMaxStep((prev) => (prev < target ? target : prev));
-    dictationControllerRef.current?.cancel();
+    cancelAllMic();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     segmentModeRef.current = null;
@@ -1146,14 +1205,45 @@ function ShadowingFlow({
 
   // Step 3: Dictation controls
   function toggleMic() {
+    if (micPhase === "stopping" || micPhase === "transcribing") return;
+    if (useWhisperRecorder) {
+      const recorder = audioRecorderRef.current;
+      if (!recorder) return;
+      if (micPhase === "starting" || micPhase === "listening") {
+        void recorder.finish().catch((err) => {
+          if (err instanceof TranscribeUnavailableError) {
+            setWhisperAvailable(false);
+            setMicError(
+              "Whisper endpoint is not deployed on the Worker yet — switched to browser mic. Tap Speak again or deploy the Worker update.",
+            );
+          }
+        });
+        return;
+      }
+      textareaRef.current?.blur();
+      stopFeedbackVoice();
+      audioRef.current?.pause();
+      segmentEndRef.current = null;
+      setPlaying(false);
+      setPlayingLineId(null);
+      setIOSAudioSession("auto");
+      setMicError("");
+      if (spokenTextRef.current || textareaRef.current?.value) {
+        lastInputSourceRef.current = "mic";
+        spokenTextRef.current = "";
+        setSpokenText("");
+        setDictationKey((k) => k + 1);
+      }
+      void recorder.start();
+      return;
+    }
+
     const controller = dictationControllerRef.current;
     if (!controller) return;
-    if (micPhase === "stopping") return;
     if (micPhase === "starting" || micPhase === "listening") {
       controller.finish();
       return;
     }
-    // End any active OS keyboard dictation cleanly before grabbing the mic.
     textareaRef.current?.blur();
     stopFeedbackVoice();
     audioRef.current?.pause();
@@ -1173,7 +1263,7 @@ function ShadowingFlow({
 
   function goToStep3Line(nextIndex: number) {
     textareaRef.current?.blur();
-    dictationControllerRef.current?.cancel();
+    cancelAllMic();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     setPlaying(false);
@@ -1290,7 +1380,7 @@ function ShadowingFlow({
   }
 
   function handleClose() {
-    dictationControllerRef.current?.cancel();
+    cancelAllMic();
     audioRef.current?.pause();
     persistFlow();
     onClose();
@@ -1968,10 +2058,12 @@ function ShadowingFlow({
 
             <div className="shadow-dictation-input-block">
               <div className="shadow-dictation-mic-row">
-                {speechSupported && (
+                {canUseMic && (
                   <button
                     type="button"
-                    disabled={micPhase === "stopping"}
+                    disabled={
+                      micPhase === "stopping" || micPhase === "transcribing"
+                    }
                     className={
                       "shadow-mic-btn" + (listeningMic ? " is-listening" : "")
                     }
@@ -1979,12 +2071,16 @@ function ShadowingFlow({
                   >
                     {listeningMic ? <MicOff size={18} /> : <Mic size={18} />}
                     {micPhase === "starting"
-                      ? "Starting mic…"
+                      ? "Opening mic…"
                       : micPhase === "listening"
-                        ? "Stop Dictation"
-                        : micPhase === "stopping"
-                          ? "Finishing…"
-                          : "Tap to Speak (Mic)"}
+                        ? useWhisperRecorder
+                          ? `Stop & Check · ${formatAudioTime(micElapsed)}`
+                          : "Stop Dictation"
+                        : micPhase === "transcribing"
+                          ? "Transcribing…"
+                          : micPhase === "stopping"
+                            ? "Finishing…"
+                            : "Tap to Speak (Mic)"}
                   </button>
                 )}
                 <button
@@ -1998,13 +2094,31 @@ function ShadowingFlow({
               </div>
 
               {micPhase !== "idle" && (
-                <p className="small muted" role="status" style={{ margin: 0 }}>
-                  {micPhase === "starting"
-                    ? "Opening microphone…"
-                    : micPhase === "listening"
-                      ? "Listening in English… Speak the sentence clearly, then tap Stop (or pause briefly)."
-                      : "Finishing dictation…"}
-                </p>
+                <div className="shadow-mic-status" role="status">
+                  {useWhisperRecorder && micPhase === "listening" && (
+                    <span className="shadow-mic-meter" aria-hidden="true">
+                      {[0.4, 0.75, 1, 0.75, 0.4].map((scale, idx) => (
+                        <i
+                          key={idx}
+                          style={{
+                            height: `${Math.max(5, Math.round(5 + micLevel * 18 * scale))}px`,
+                          }}
+                        />
+                      ))}
+                    </span>
+                  )}
+                  <p className="small muted" style={{ margin: 0 }}>
+                    {micPhase === "starting"
+                      ? "Opening microphone…"
+                      : micPhase === "listening"
+                        ? useWhisperRecorder
+                          ? "Recording… Say the sentence clearly, then tap Stop & Check."
+                          : "Listening in English… Speak clearly, then tap Stop."
+                        : micPhase === "transcribing"
+                          ? "Transcribing your voice with Whisper…"
+                          : "Finishing recording…"}
+                  </p>
+                </div>
               )}
 
               <label className="shadow-dictation-label">
@@ -2020,7 +2134,7 @@ function ShadowingFlow({
                   lang="en-US"
                   autoComplete="off"
                   onFocus={() => {
-                    dictationControllerRef.current?.cancel();
+                    cancelAllMic();
                     stopFeedbackVoice();
                     audioRef.current?.pause();
                     segmentEndRef.current = null;

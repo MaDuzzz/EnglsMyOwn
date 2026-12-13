@@ -10,6 +10,9 @@ const env = {
     head: vi.fn(async () => ({ size: 100, httpEtag: '"audio-etag"' })),
     get: vi.fn(async () => ({ body: new Blob([new Uint8Array(100)]).stream() })),
   },
+  AI: {
+    run: vi.fn(async () => ({ text: "  I saw that too. The rain is supposed to start before lunch. " })),
+  },
 };
 const origin = "https://maduzzz.github.io";
 const token = `header.${Buffer.from(JSON.stringify({
@@ -70,5 +73,52 @@ describe("private shadowing media", () => {
     expect((await worker.fetch(request(1, `Bearer ${token}`, "draft-lesson"), env)).status).toBe(404);
     expect((await worker.fetch(request(1, `Bearer ${token}`, "../secret"), env)).status).toBe(400);
     expect(env.AUDIO.head).not.toHaveBeenCalled();
+  });
+
+  it("transcribes audio via Workers AI only for approved accounts and bounded clips", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      fields: { status: { stringValue: "approved" } },
+    }))));
+    const okReq = new Request(`${base}/v1/transcribe`, {
+      method: "POST",
+      headers: {
+        origin,
+        authorization: `Bearer ${token}`,
+        "content-type": "audio/mp4",
+      },
+      body: new Uint8Array([1, 2, 3, 4, 5]),
+    });
+    const okRes = await worker.fetch(okReq, env);
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      text: "I saw that too. The rain is supposed to start before lunch.",
+    });
+    expect(env.AI.run).toHaveBeenCalledWith(
+      "@cf/openai/whisper-large-v3-turbo",
+      expect.objectContaining({
+        language: "en",
+        task: "transcribe",
+        audio: expect.any(String),
+      }),
+    );
+
+    // Rejects empty clip
+    const emptyReq = new Request(`${base}/v1/transcribe`, {
+      method: "POST",
+      headers: { origin, authorization: `Bearer ${token}`, "content-type": "audio/mp4" },
+      body: new Uint8Array([]),
+    });
+    expect((await worker.fetch(emptyReq, env)).status).toBe(400);
+
+    // Rejects unapproved learner
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      fields: { status: { stringValue: "pending" } },
+    }))));
+    const unauthReq = new Request(`${base}/v1/transcribe`, {
+      method: "POST",
+      headers: { origin, authorization: `Bearer ${token}`, "content-type": "audio/mp4" },
+      body: new Uint8Array([1, 2, 3]),
+    });
+    expect((await worker.fetch(unauthReq, env)).status).toBe(403);
   });
 });

@@ -6,6 +6,9 @@
   "r2_buckets": [
     { "binding": "AUDIO", "bucket_name": "englsmyown-shadowing" }
   ],
+  "ai": {
+    "binding": "AI"
+  },
   "vars": {
     "FIREBASE_PROJECT_ID": "english-app-6ca48",
     "ALLOWED_ORIGINS": "https://maduzzz.github.io,http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:5176"

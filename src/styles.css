@@ -5189,6 +5189,25 @@ textarea {
   opacity: 0.48;
   cursor: not-allowed;
 }
+.shadow-mic-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.shadow-mic-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  flex-shrink: 0;
+}
+.shadow-mic-meter i {
+  display: block;
+  width: 3.5px;
+  border-radius: 999px;
+  background: #c93d3d;
+  transition: height 90ms ease-out;
+}
 @keyframes mic-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(201, 61, 61, 0.35); }
   50% { box-shadow: 0 0 0 10px rgba(201, 61, 61, 0); }
