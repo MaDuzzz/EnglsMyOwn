@@ -5,6 +5,7 @@ import {
   LiveFluxDictation,
   downsampleToInt16,
   extractSpeechTranscript,
+  resampleToInt16,
   type MicPhase,
   type SpeechRecognitionEventLike,
   type SpeechRecognitionLike,
@@ -292,6 +293,96 @@ describe("AudioDictationRecorder (MediaRecorder + Whisper)", () => {
     ]);
     expect(errors.filter(Boolean)).toEqual([]);
   });
+
+  it("does not abort on Bluetooth zero-filled AnalyserNode and still lets learner finish and transcribe", async () => {
+    const fakeTrack = { label: "AirPods Pro", stop: vi.fn() };
+    const fakeStream = {
+      getTracks: () => [fakeTrack],
+      getAudioTracks: () => [fakeTrack],
+    } as unknown as MediaStream;
+
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      mimeType = "audio/mp4";
+      state = "inactive";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({
+          data: new Blob([new Uint8Array(2048)], { type: "audio/mp4" }),
+        });
+        this.onstop?.();
+      }
+    }
+
+    class ZeroAnalyserAudioCtx {
+      state = "running";
+      onstatechange: (() => void) | null = null;
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: () => {} });
+      createAnalyser = () => ({
+        fftSize: 256,
+        getByteTimeDomainData: (buf: Uint8Array) => {
+          buf.fill(128); // exact 0.0 PCM in unsigned 8-bit
+        },
+      });
+    }
+
+    const sessionHistory: string[] = [];
+    const audioSession = {
+      _type: "auto",
+      get type() {
+        return this._type;
+      },
+      set type(val: string) {
+        this._type = val;
+        sessionHistory.push(val);
+      },
+    };
+
+    vi.stubGlobal("window", { AudioContext: ZeroAnalyserAudioCtx });
+    vi.stubGlobal("navigator", {
+      userAgent: "iPhone Safari",
+      audioSession,
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => fakeStream),
+      },
+    });
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+
+    vi.useFakeTimers();
+    const transcripts: string[] = [];
+    const errors: string[] = [];
+    const labels: string[] = [];
+    const recorder = new AudioDictationRecorder(
+      {
+        onPhase: () => {},
+        onTranscript: (t) => transcripts.push(t),
+        onError: (e) => errors.push(e),
+        onMicLabel: (l) => labels.push(l),
+      },
+      async () => "AirPods recording succeeded",
+    );
+
+    expect(await recorder.start()).toBe(true);
+    expect(labels).toContain("AirPods Pro");
+
+    // Advance past 7.5s — must NOT cancel because AnalyserNode is reading exact zeros!
+    vi.advanceTimersByTime(8500);
+    expect(recorder.getPhase()).toBe("listening");
+    expect(errors.filter(Boolean)).toEqual([]);
+
+    await recorder.finish();
+    expect(recorder.getPhase()).toBe("idle");
+    expect(transcripts).toEqual(["AirPods recording succeeded"]);
+    expect(sessionHistory).toEqual(["play-and-record", "playback", "auto"]);
+  });
 });
 
 describe("LiveFluxDictation (real-time WebSocket streaming + EndOfTurn auto-stop)", () => {
@@ -300,13 +391,39 @@ describe("LiveFluxDictation (real-time WebSocket streaming + EndOfTurn auto-stop
     vi.useRealTimers();
   });
 
-  it("downsamples 48kHz Float32 audio cleanly to 16kHz Int16 PCM", () => {
-    const input = new Float32Array(480); // 10ms @ 48kHz
-    input.fill(0.5);
-    const out = downsampleToInt16(input, 48000, 16000);
-    expect(out.length).toBe(160); // 10ms @ 16kHz
-    expect(out[0]).toBeGreaterThan(16000);
-    expect(out[0]).toBeLessThanOrEqual(16384);
+  it("resamples 48kHz, 24kHz AirPods wideband, 16kHz, and 8kHz Bluetooth HFP SCO cleanly to 16kHz Int16 PCM", () => {
+    // 48kHz -> 16kHz downsampling
+    const input48 = new Float32Array(480); // 10ms @ 48kHz
+    input48.fill(0.5);
+    const out48 = downsampleToInt16(input48, 48000, 16000);
+    expect(out48.length).toBe(160);
+    expect(out48[0]).toBeGreaterThan(16000);
+    expect(out48[0]).toBeLessThanOrEqual(16384);
+
+    // 8kHz Bluetooth HFP SCO -> 16kHz linear interpolation upsampling
+    const input8 = new Float32Array(80); // 10ms @ 8kHz
+    for (let i = 0; i < input8.length; i++) input8[i] = i / 80;
+    const out8 = resampleToInt16(input8, 8000, 16000);
+    expect(out8.length).toBe(160); // 10ms @ 16kHz
+    // Mid-sample between input8[0]=0 and input8[1]=1/80 should be ~0.5/80 * 32767 ≈ 205
+    expect(out8[0]).toBe(0);
+    expect(out8[1]).toBeGreaterThan(180);
+    expect(out8[1]).toBeLessThan(230);
+
+    // 24kHz AirPods wideband -> 16kHz
+    const input24 = new Float32Array(240);
+    input24.fill(-0.25);
+    const out24 = resampleToInt16(input24, 24000, 16000);
+    expect(out24.length).toBe(160);
+    expect(out24[0]).toBeLessThan(-8000);
+    expect(out24[0]).toBeGreaterThanOrEqual(-8200);
+
+    // 16kHz native passthrough
+    const input16 = new Float32Array(160);
+    input16.fill(0.25);
+    const out16 = resampleToInt16(input16, 16000, 16000);
+    expect(out16.length).toBe(160);
+    expect(out16[0]).toBeGreaterThan(8100);
   });
 
   it("streams live transcripts, combines two sentences across pause, and auto-stops immediately when passing", async () => {
@@ -344,6 +461,8 @@ describe("LiveFluxDictation (real-time WebSocket streaming + EndOfTurn auto-stop
     }
 
     class FakeAudioCtx {
+      state = "running";
+      onstatechange: (() => void) | null = null;
       sampleRate = 48000;
       destination = {};
       resume = vi.fn(async () => {});
@@ -359,10 +478,18 @@ describe("LiveFluxDictation (real-time WebSocket streaming + EndOfTurn auto-stop
 
     vi.stubGlobal("window", { AudioContext: FakeAudioCtx });
     vi.stubGlobal("WebSocket", FakeWS);
+    const fakeTrack = {
+      label: "Built-in Microphone",
+      onunmute: null,
+      stop: () => {
+        stopTrackCalls++;
+      },
+    };
     vi.stubGlobal("navigator", {
       mediaDevices: {
         getUserMedia: vi.fn(async () => ({
-          getTracks: () => [{ stop: () => { stopTrackCalls++; } }],
+          getTracks: () => [fakeTrack],
+          getAudioTracks: () => [fakeTrack],
         })),
       },
     });
@@ -418,5 +545,128 @@ describe("LiveFluxDictation (real-time WebSocket streaming + EndOfTurn auto-stop
     expect(ws.closed).toBe(true);
     expect(stopTrackCalls).toBe(1);
     expect(fallbacks).toEqual([]);
+  });
+
+  it("sequences iOS Bluetooth AudioSession, creates native-rate AudioContext AFTER getUserMedia, and falls back on silent Bluetooth buffers", async () => {
+    const events: string[] = [];
+    const sockets: FakeWS[] = [];
+    let scriptProcessor: {
+      onaudioprocess: ((e: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null;
+      connect: () => void;
+      disconnect: () => void;
+    } | null = null;
+
+    class FakeWS {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = 0;
+      binaryType = "blob";
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+      openNow() {
+        this.readyState = 1;
+        this.onopen?.();
+      }
+    }
+
+    class FakeAudioCtx {
+      state = "running";
+      onstatechange: (() => void) | null = null;
+      sampleRate = 8000; // Bluetooth HFP SCO hardware rate
+      destination = {};
+      constructor(opts?: AudioContextOptions) {
+        events.push(`AudioContext(${opts ? JSON.stringify(opts) : "native"})`);
+      }
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: () => {}, disconnect: () => {} });
+      createScriptProcessor = () => {
+        scriptProcessor = {
+          onaudioprocess: null,
+          connect: () => {},
+          disconnect: () => {},
+        };
+        return scriptProcessor;
+      };
+      createGain = () => ({ gain: { value: 1 }, connect: () => {}, disconnect: () => {} });
+    }
+
+    const audioSession = {
+      _type: "playback",
+      get type() {
+        return this._type;
+      },
+      set type(val: string) {
+        this._type = val;
+        events.push(`session:${val}`);
+      },
+    };
+
+    const btTrack = { label: "AirPods Pro", onunmute: null, stop: vi.fn() };
+    vi.stubGlobal("window", { AudioContext: FakeAudioCtx });
+    vi.stubGlobal("WebSocket", FakeWS);
+    vi.stubGlobal("navigator", {
+      audioSession,
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => {
+          events.push("getUserMedia");
+          return {
+            getTracks: () => [btTrack],
+            getAudioTracks: () => [btTrack],
+          };
+        }),
+      },
+    });
+
+    vi.useFakeTimers();
+    const fallbacks: string[] = [];
+    const labels: string[] = [];
+    const live = new LiveFluxDictation(
+      {
+        onPhase: () => {},
+        onTranscript: () => {},
+        onError: () => {},
+        onMicLabel: (l) => labels.push(l),
+        onFallback: (r) => fallbacks.push(r),
+      },
+      async () => "wss://shadow.example.workers.dev/v1/live?exp=9999999999&sig=ok",
+    );
+
+    expect(await live.start()).toBe(true);
+    // Critical Bluetooth ordering: auto -> getUserMedia -> play-and-record -> AudioContext(native)
+    expect(events).toEqual([
+      "session:auto",
+      "getUserMedia",
+      "session:play-and-record",
+      "AudioContext(native)",
+    ]);
+    expect(labels).toContain("AirPods Pro");
+
+    sockets[0].openNow();
+    expect(live.getPhase()).toBe("listening");
+
+    // Simulate Bluetooth headset delivering all-zero buffers (frames arrive, so 2.5s stall timer clears,
+    // but samples stay literal 0.0 -> 5s deadAudioTimer must trigger Whisper fallback!)
+    const zeroBuf = new Float32Array(4096);
+    scriptProcessor?.onaudioprocess?.({
+      inputBuffer: { getChannelData: () => zeroBuf },
+    });
+    vi.advanceTimersByTime(3000);
+    expect(fallbacks).toEqual([]); // Still listening at 3s
+    vi.advanceTimersByTime(2200);
+    expect(fallbacks.length).toBe(1);
+    expect(fallbacks[0]).toMatch(/silence/i);
+    expect(live.getPhase()).toBe("idle");
+    // Session cleanly reset back through playback -> auto on teardown
+    expect(events.slice(-2)).toEqual(["session:playback", "session:auto"]);
   });
 });

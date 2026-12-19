@@ -54,6 +54,7 @@ import {
   playAnswerFeedback,
   playCompletionFanfare,
   prepareCompletionAudio,
+  releaseFeedbackAudioContext,
   stopFeedbackVoice,
 } from "../lib/feedbackAudio";
 import {
@@ -62,9 +63,12 @@ import {
   LiveFluxDictation,
   TranscribeUnavailableError,
   getSpeechRecognitionCtor,
+  listAudioInputDevices,
+  resetIOSAudioSessionAfterMic,
   setIOSAudioSession,
   supportsAudioRecording,
   supportsLiveStreaming,
+  type AudioInputDevice,
   type MicPhase,
 } from "../lib/dictation";
 import { Button, Empty, Modal, ProgressBar } from "./ui";
@@ -633,9 +637,21 @@ function ShadowingFlow({
   const [micPhase, setMicPhase] = useState<MicPhase>("idle");
   const [micLevel, setMicLevel] = useState(0);
   const [micElapsed, setMicElapsed] = useState(0);
+  const [activeMicLabel, setActiveMicLabel] = useState("");
+  const [micDevices, setMicDevices] = useState<AudioInputDevice[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState("");
   const [micError, setMicError] = useState("");
   const [liveAvailable, setLiveAvailable] = useState(true);
   const [whisperAvailable, setWhisperAvailable] = useState(true);
+  const refreshMicDevicesRef = useRef<() => void>(() => {});
+  refreshMicDevicesRef.current = () => {
+    void listAudioInputDevices().then((devices) => {
+      setMicDevices(devices);
+      setSelectedMicId((current) =>
+        current && !devices.some((d) => d.deviceId === current) ? "" : current,
+      );
+    });
+  };
   const liveTicketCacheRef = useRef<{ url: string; expiresAt: number } | null>(
     null,
   );
@@ -691,6 +707,10 @@ function ShadowingFlow({
         onError: (message) => setMicError(message),
         onLevel: (level) => setMicLevel(level),
         onElapsed: (sec) => setMicElapsed(sec),
+        onMicLabel: (label) => {
+          setActiveMicLabel(label);
+          if (label) refreshMicDevicesRef.current();
+        },
       },
       async (blob, mimeType) => {
         if (!audioBase || !auth?.currentUser) {
@@ -727,13 +747,21 @@ function ShadowingFlow({
         onError: (message) => setMicError(message),
         onLevel: (level) => setMicLevel(level),
         onElapsed: (sec) => setMicElapsed(sec),
+        onMicLabel: (label) => {
+          setActiveMicLabel(label);
+          if (label) refreshMicDevicesRef.current();
+        },
         shouldAutoStopImmediately: (transcript) =>
           scoreDictation(currentStep3TextRef.current, transcript).passed,
-        onFallback: () => {
+        onFallback: (reason) => {
           liveTicketCacheRef.current = null;
           setLiveAvailable(false);
+          const isHeadphoneAudioIssue =
+            /silence|stalled|AudioContext/i.test(reason);
           setMicError(
-            "Live streaming unavailable right now — switched to auto-stop Whisper mode. Tap Speak to continue.",
+            isHeadphoneAudioIssue
+              ? "Headphone mic switched to compatible recording mode — tap Speak once more to continue."
+              : "Live streaming unavailable right now — switched to auto-stop Whisper mode. Tap Speak to continue.",
           );
         },
       },
@@ -771,6 +799,7 @@ function ShadowingFlow({
     dictationControllerRef.current?.cancel();
     setMicLevel(0);
     setMicElapsed(0);
+    setActiveMicLabel("");
   }
 
   function setDictationTextFromDom(next: string) {
@@ -954,10 +983,19 @@ function ShadowingFlow({
     };
   }, [demo, lesson.id, activeRepeats, loadAttempt, urlCache]);
 
-  // Sync iOS AudioSession mode when entering/leaving Step 3 so playback never blocks mic
+  // Sync iOS AudioSession mode and track connected headphone/mic devices in Step 3
   useEffect(() => {
     if (step === 3) {
       setIOSAudioSession("auto");
+      refreshMicDevicesRef.current();
+      const mediaDevices = navigator.mediaDevices;
+      const handleDeviceChange = () => {
+        refreshMicDevicesRef.current();
+      };
+      mediaDevices?.addEventListener?.("devicechange", handleDeviceChange);
+      return () => {
+        mediaDevices?.removeEventListener?.("devicechange", handleDeviceChange);
+      };
     } else {
       setIOSAudioSession("playback");
     }
@@ -1083,6 +1121,10 @@ function ShadowingFlow({
     lineId?: number,
   ) {
     cancelAllMic();
+    if (mode === "step3-line") {
+      // Ensure Bluetooth headphones restore stereo A2DP before playing reference clips.
+      resetIOSAudioSessionAfterMic();
+    }
     const audio = audioRef.current;
     if (!audio || !ready) return;
     setAudioError("");
@@ -1274,6 +1316,7 @@ function ShadowingFlow({
   function prepareMicStart() {
     textareaRef.current?.blur();
     stopFeedbackVoice();
+    releaseFeedbackAudioContext();
     audioRef.current?.pause();
     segmentEndRef.current = null;
     setPlaying(false);
@@ -1290,6 +1333,7 @@ function ShadowingFlow({
 
   function toggleMic() {
     if (micPhase === "stopping" || micPhase === "transcribing") return;
+    const preferredMic = selectedMicId || undefined;
     if (useLiveFlux) {
       const live = liveFluxRef.current;
       if (!live) return;
@@ -1298,7 +1342,7 @@ function ShadowingFlow({
         return;
       }
       prepareMicStart();
-      void live.start();
+      void live.start(preferredMic);
       return;
     }
 
@@ -1317,7 +1361,7 @@ function ShadowingFlow({
         return;
       }
       prepareMicStart();
-      void recorder.start();
+      void recorder.start(preferredMic);
       return;
     }
 
@@ -2167,6 +2211,32 @@ function ShadowingFlow({
                 </button>
               </div>
 
+              {micDevices.length > 1 && (useLiveFlux || useWhisperRecorder) && (
+                <div className="shadow-mic-device-row">
+                  <label htmlFor="shadow-mic-select" className="small muted">
+                    Mic input
+                  </label>
+                  <select
+                    id="shadow-mic-select"
+                    className="shadow-mic-select"
+                    value={selectedMicId}
+                    disabled={micPhase !== "idle"}
+                    onChange={(e) => {
+                      setSelectedMicId(e.target.value);
+                      setLiveAvailable(true);
+                      setMicError("");
+                    }}
+                  >
+                    <option value="">Auto (Default mic / Headset)</option>
+                    {micDevices.map((dev) => (
+                      <option key={dev.deviceId} value={dev.deviceId}>
+                        {dev.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {micPhase !== "idle" && (
                 <div className="shadow-mic-status" role="status">
                   {(useLiveFlux || useWhisperRecorder) &&
@@ -2189,9 +2259,9 @@ function ShadowingFlow({
                         : "Opening microphone…"
                       : micPhase === "listening"
                         ? useLiveFlux
-                          ? "Live — words appear as you speak and stop automatically when you finish."
+                          ? `${activeMicLabel ? `Live (${activeMicLabel})` : "Live"} — words appear as you speak and stop automatically when you finish.`
                           : useWhisperRecorder
-                            ? "Speak the sentence — auto-stops when you pause (or tap to stop early)."
+                            ? `${activeMicLabel ? `Listening (${activeMicLabel})` : "Listening"} — auto-stops when you pause (or tap to stop early).`
                             : "Listening in English… Speak clearly, then tap Stop."
                         : micPhase === "transcribing"
                           ? "Checking your pronunciation…"

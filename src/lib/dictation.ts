@@ -94,16 +94,28 @@ export function setIOSAudioSession(
 }
 
 /**
- * Downsamples Float32 PCM audio from any device sample rate (e.g. 48kHz / 44.1kHz on iPhone)
+ * Releases iOS play-and-record telephony routing so Bluetooth headphones (AirPods, etc.)
+ * switch cleanly back from mono HFP to high-fidelity stereo A2DP playback.
+ */
+export function resetIOSAudioSessionAfterMic() {
+  setIOSAudioSession("playback");
+  setIOSAudioSession("auto");
+}
+
+/**
+ * Resamples Float32 PCM audio from ANY device/Bluetooth sample rate
+ * (including 8kHz Bluetooth HFP SCO, 16kHz mSBC, 24kHz AirPods wideband, 44.1kHz, 48kHz)
  * to 16kHz signed 16-bit little-endian PCM (linear16) for Deepgram Flux.
  */
-export function downsampleToInt16(
+export function resampleToInt16(
   input: Float32Array,
   inputRate: number,
   targetRate = 16000,
 ): Int16Array {
-  if (!input.length) return new Int16Array(0);
-  if (inputRate <= targetRate) {
+  if (!input.length || !Number.isFinite(inputRate) || inputRate <= 0) {
+    return new Int16Array(0);
+  }
+  if (inputRate === targetRate) {
     const out = new Int16Array(input.length);
     for (let i = 0; i < input.length; i++) {
       const s = Math.max(-1, Math.min(1, input[i]));
@@ -111,6 +123,27 @@ export function downsampleToInt16(
     }
     return out;
   }
+  if (inputRate < targetRate) {
+    // Linear interpolation upsampling (critical for 8kHz Bluetooth HFP SCO headsets!)
+    const ratio = inputRate / targetRate;
+    const outputLength = Math.max(1, Math.round(input.length / ratio));
+    const out = new Int16Array(outputLength);
+    for (let i = 0; i < outputLength; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = input[Math.min(idx, input.length - 1)];
+      const b = input[Math.min(idx + 1, input.length - 1)];
+      const sample = a + (b - a) * frac;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      out[i] =
+        clamped < 0
+          ? Math.round(clamped * 0x8000)
+          : Math.round(clamped * 0x7fff);
+    }
+    return out;
+  }
+  // Box-average downsampling (48kHz / 44.1kHz / 24kHz -> 16kHz)
   const ratio = inputRate / targetRate;
   const outputLength = Math.max(1, Math.floor(input.length / ratio));
   const out = new Int16Array(outputLength);
@@ -131,6 +164,8 @@ export function downsampleToInt16(
   }
   return out;
 }
+
+export const downsampleToInt16 = resampleToInt16;
 
 export function extractSpeechTranscript(
   event: SpeechRecognitionEventLike,
@@ -462,16 +497,108 @@ export type LiveFluxCallbacks = {
   onError: (message: string) => void;
   onLevel?: (level: number) => void;
   onElapsed?: (seconds: number) => void;
+  onMicLabel?: (label: string) => void;
   /** Return true if the current transcript already passes >80% so EndOfTurn stops immediately with zero grace wait. */
   shouldAutoStopImmediately?: (transcript: string) => boolean;
-  /** Called if live WebSocket fails or hits quota so caller can fall back to Whisper seamlessly. */
+  /** Called if live WebSocket fails, Bluetooth AudioContext is silent, or quota hits so caller falls back to Whisper seamlessly. */
   onFallback?: (reason: string) => void;
 };
 
+const WORKLET_PROCESSOR_CODE = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const input = inputs[0];
+    if (input && input[0] && input[0].length) {
+      const copy = new Float32Array(input[0].length);
+      copy.set(input[0]);
+      this.port.postMessage(copy, [copy.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("engls-pcm-capture", PcmCaptureProcessor);
+`;
+
+export type AudioInputDevice = {
+  deviceId: string;
+  label: string;
+};
+
+/**
+ * Lists available microphone input devices (labels are populated once mic permission is granted).
+ * Returns an empty array on browsers/environments without enumerateDevices.
+ */
+export async function listAudioInputDevices(): Promise<AudioInputDevice[]> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.mediaDevices?.enumerateDevices
+  ) {
+    return [];
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const seen = new Set<string>();
+    const out: AudioInputDevice[] = [];
+    for (const dev of devices) {
+      if (dev.kind !== "audioinput" || !dev.deviceId) continue;
+      if (seen.has(dev.deviceId)) continue;
+      seen.add(dev.deviceId);
+      out.push({
+        deviceId: dev.deviceId,
+        label: dev.label?.trim() || `Microphone ${out.length + 1}`,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function requestMicStream(deviceId?: string): Promise<MediaStream> {
+  // Reset AudioSession before getUserMedia so iOS clears stale playback-only Bluetooth routes.
+  setIOSAudioSession("auto");
+  const preferredId =
+    deviceId && deviceId !== "default" ? { deviceId: { ideal: deviceId } } : {};
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        ...preferredId,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+  } catch (firstErr) {
+    const name = (firstErr as { name?: string })?.name || "";
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+      throw firstErr;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: deviceId && deviceId !== "default" ? { ...preferredId } : true,
+      });
+    } catch (secondErr) {
+      const secondName = (secondErr as { name?: string })?.name || "";
+      if (
+        secondName === "NotAllowedError" ||
+        secondName === "PermissionDeniedError"
+      ) {
+        throw secondErr;
+      }
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+  }
+  // Explicitly switch to play-and-record AFTER getUserMedia so iOS routes Bluetooth HFP (AirPods mic) cleanly.
+  setIOSAudioSession("play-and-record");
+  return stream;
+}
+
 /**
  * Real-time live speech-to-text over Cloudflare Workers AI (@cf/deepgram/flux) WebSocket.
- * Streams 16kHz linear16 PCM from the mic, displays words live while speaking,
- * and auto-stops hands-free on EndOfTurn without requiring a manual Stop tap.
+ * Bluetooth-safe: acquires mic stream + negotiates HFP route FIRST, creates AudioContext at the
+ * device's native hardware sample rate, uses AudioWorklet (with ScriptProcessorNode fallback),
+ * resamples any rate (8kHz SCO..48kHz) to 16kHz PCM, and auto-detects silent Bluetooth AudioContext.
  */
 export class LiveFluxDictation {
   private readonly callbacks: LiveFluxCallbacks;
@@ -484,6 +611,8 @@ export class LiveFluxDictation {
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private workletUrl: string | null = null;
   private silentGain: GainNode | null = null;
   private completedTurns: string[] = [];
   private committedTurnIndices = new Set<number>();
@@ -491,6 +620,8 @@ export class LiveFluxDictation {
   private startedAt = 0;
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private stalledAudioTimer: ReturnType<typeof setTimeout> | null = null;
+  private deadAudioTimer: ReturnType<typeof setTimeout> | null = null;
   private noSpeechTimer: ReturnType<typeof setTimeout> | null = null;
   private eotGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private maxTimer: ReturnType<typeof setTimeout> | null = null;
@@ -523,6 +654,14 @@ export class LiveFluxDictation {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
     }
+    if (this.stalledAudioTimer !== null) {
+      clearTimeout(this.stalledAudioTimer);
+      this.stalledAudioTimer = null;
+    }
+    if (this.deadAudioTimer !== null) {
+      clearTimeout(this.deadAudioTimer);
+      this.deadAudioTimer = null;
+    }
     if (this.noSpeechTimer !== null) {
       clearTimeout(this.noSpeechTimer);
       this.noSpeechTimer = null;
@@ -539,6 +678,23 @@ export class LiveFluxDictation {
 
   private teardown() {
     this.clearTimers();
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      try {
+        this.workletNode.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.workletNode = null;
+    }
+    if (this.workletUrl) {
+      try {
+        URL.revokeObjectURL(this.workletUrl);
+      } catch {
+        /* ignore */
+      }
+      this.workletUrl = null;
+    }
     if (this.processorNode) {
       this.processorNode.onaudioprocess = null;
       try {
@@ -565,11 +721,13 @@ export class LiveFluxDictation {
       this.silentGain = null;
     }
     if (this.audioCtx) {
+      this.audioCtx.onstatechange = null;
       void this.audioCtx.close().catch(() => {});
       this.audioCtx = null;
     }
     if (this.stream) {
       this.stream.getTracks().forEach((track) => {
+        track.onunmute = null;
         try {
           track.stop();
         } catch {
@@ -577,6 +735,7 @@ export class LiveFluxDictation {
         }
       });
       this.stream = null;
+      resetIOSAudioSessionAfterMic();
     }
     if (this.ws) {
       const sock = this.ws;
@@ -598,9 +757,10 @@ export class LiveFluxDictation {
     }
     this.callbacks.onLevel?.(0);
     this.callbacks.onElapsed?.(0);
+    this.callbacks.onMicLabel?.("");
   }
 
-  async start(): Promise<boolean> {
+  async start(deviceId?: string): Promise<boolean> {
     if (!supportsLiveStreaming()) {
       this.callbacks.onFallback?.("Live streaming is not supported in this browser.");
       return false;
@@ -614,9 +774,9 @@ export class LiveFluxDictation {
     this.callbacks.onError("");
     this.callbacks.onLevel?.(0);
     this.callbacks.onElapsed?.(0);
+    this.callbacks.onMicLabel?.("");
     this.setPhase("starting");
 
-    // Create AudioContext synchronously inside user gesture so iOS Safari unlocks it immediately.
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext })
@@ -626,47 +786,23 @@ export class LiveFluxDictation {
       this.callbacks.onFallback?.("AudioContext unavailable");
       return false;
     }
-    let ctx: AudioContext;
+
+    // Kick off signed WS ticket request immediately, but DO NOT block AudioContext creation on network RTT.
+    // Acquiring mic stream FIRST lets Bluetooth headphones (AirPods / HFP) finish negotiating hardware rate
+    // right inside the user gesture before creating the native-rate AudioContext.
+    const wsUrlPromise = this.getWsUrl().then(
+      (value) => ({ ok: true as const, value }),
+      (reason: unknown) => ({ ok: false as const, reason }),
+    );
+
+    let stream: MediaStream;
     try {
-      ctx = new AudioCtx({ sampleRate: 16000 });
-    } catch {
-      ctx = new AudioCtx();
-    }
-    this.audioCtx = ctx;
-    void ctx.resume().catch(() => {});
-
-    // Fetch signed WebSocket URL and open microphone in parallel for minimum latency.
-    const [wsUrlResult, streamResult] = await Promise.allSettled([
-      this.getWsUrl(),
-      navigator.mediaDevices
-        .getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        })
-        .catch((firstErr) => {
-          const name = (firstErr as { name?: string })?.name || "";
-          if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-            throw firstErr;
-          }
-          return navigator.mediaDevices.getUserMedia({ audio: true });
-        }),
-    ]);
-
-    if (this.generation !== gen) {
-      if (streamResult.status === "fulfilled") {
-        streamResult.value.getTracks().forEach((t) => t.stop());
-      }
-      this.teardown();
-      return false;
-    }
-
-    if (streamResult.status === "rejected") {
+      stream = await requestMicStream(deviceId);
+    } catch (err) {
+      if (this.generation !== gen) return false;
       this.teardown();
       this.setPhase("idle");
-      const name = (streamResult.reason as { name?: string })?.name || "";
+      const name = (err as { name?: string })?.name || "";
       this.callbacks.onError(
         micErrorMessage(
           name === "NotAllowedError" || name === "PermissionDeniedError"
@@ -677,15 +813,87 @@ export class LiveFluxDictation {
       return false;
     }
 
-    this.stream = streamResult.value;
+    if (this.generation !== gen) {
+      stream.getTracks().forEach((t) => t.stop());
+      resetIOSAudioSessionAfterMic();
+      this.teardown();
+      return false;
+    }
 
-    if (wsUrlResult.status === "rejected" || !wsUrlResult.value) {
+    this.stream = stream;
+    const primaryTrack = stream.getAudioTracks?.()[0];
+    if (primaryTrack?.label) {
+      this.callbacks.onMicLabel?.(primaryTrack.label);
+    }
+
+    // Create AudioContext at the hardware's NATIVE sample rate immediately after getUserMedia & play-and-record
+    // so AirPods / Bluetooth HFP never hits a sample-rate mismatch or expired user gesture!
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx();
+    } catch {
+      this.teardown();
+      this.setPhase("idle");
+      this.callbacks.onFallback?.("Could not create AudioContext.");
+      return false;
+    }
+    this.audioCtx = ctx;
+    // Automatically resume if iOS briefly interrupts AudioContext during Bluetooth HFP switch.
+    ctx.onstatechange = () => {
+      if (this.generation !== gen || this.audioCtx !== ctx) return;
+      if (ctx.state === "suspended" || (ctx.state as string) === "interrupted") {
+        void ctx.resume().catch(() => {});
+      }
+    };
+    if (primaryTrack) {
+      primaryTrack.onunmute = () => {
+        if (this.generation === gen && this.audioCtx === ctx) {
+          void ctx.resume().catch(() => {});
+        }
+      };
+    }
+
+    // Resume AudioContext & preload AudioWorklet in parallel with the signed WS ticket fetch
+    // so ws.onopen can attach the capture graph synchronously with zero dropped initial audio.
+    let workletReady = false;
+    const workletPrepPromise = (async () => {
+      await ctx.resume().catch(() => {});
+      if (
+        this.generation !== gen ||
+        typeof AudioWorkletNode === "undefined" ||
+        !ctx.audioWorklet ||
+        typeof URL === "undefined" ||
+        typeof URL.createObjectURL !== "function"
+      ) {
+        return;
+      }
+      try {
+        const blob = new Blob([WORKLET_PROCESSOR_CODE], {
+          type: "application/javascript",
+        });
+        const moduleUrl = URL.createObjectURL(blob);
+        this.workletUrl = moduleUrl;
+        await ctx.audioWorklet.addModule(moduleUrl);
+        if (this.generation === gen && this.audioCtx === ctx) {
+          workletReady = true;
+        }
+      } catch {
+        workletReady = false;
+      }
+    })();
+
+    const [wsUrlResult] = await Promise.all([wsUrlPromise, workletPrepPromise]);
+    if (this.generation !== gen) {
+      this.teardown();
+      return false;
+    }
+
+    if (!wsUrlResult.ok || !wsUrlResult.value) {
       this.teardown();
       this.setPhase("idle");
       this.callbacks.onFallback?.(
-        (wsUrlResult.status === "rejected"
-          ? (wsUrlResult.reason as Error)?.message
-          : "") || "Could not prepare live stream.",
+        (!wsUrlResult.ok ? (wsUrlResult.reason as Error)?.message : "") ||
+          "Could not prepare live stream.",
       );
       return false;
     }
@@ -719,31 +927,53 @@ export class LiveFluxDictation {
         this.connectTimer = null;
       }
 
-      void this.audioCtx.resume().catch(() => {});
+      if (
+        this.audioCtx.state === "suspended" ||
+        (this.audioCtx.state as string) === "interrupted"
+      ) {
+        void this.audioCtx.resume().catch(() => {});
+      }
+
       const source = this.audioCtx.createMediaStreamSource(this.stream);
-      const processor = this.audioCtx.createScriptProcessor(2048, 1, 1);
       const silent = this.audioCtx.createGain();
       silent.gain.value = 0;
-
       this.sourceNode = source;
-      this.processorNode = processor;
       this.silentGain = silent;
 
       // Buffer ~80ms (1280 samples @ 16kHz = 2560 bytes) chunks for smooth Flux recognition.
       let pending: number[] = [];
       const CHUNK_SAMPLES = 1280;
+      let audioFramesReceived = 0;
+      let everHeardNonZero = false;
 
-      processor.onaudioprocess = (event) => {
-        if (this.generation !== gen || ws.readyState !== WebSocket.OPEN) return;
-        const input = event.inputBuffer.getChannelData(0);
+      const handleFloatChunk = (input: Float32Array) => {
+        if (
+          this.generation !== gen ||
+          ws.readyState !== WebSocket.OPEN ||
+          !this.audioCtx
+        )
+          return;
+        audioFramesReceived++;
+        if (this.stalledAudioTimer !== null) {
+          clearTimeout(this.stalledAudioTimer);
+          this.stalledAudioTimer = null;
+        }
         let peak = 0;
         for (let i = 0; i < input.length; i++) {
           const v = Math.abs(input[i]);
           if (v > peak) peak = v;
         }
+        // Threshold 1e-6 distinguishes literal IEEE-754 dead-zero WebAudio buffers from quiet/noise-gated mics.
+        if (peak > 1e-6) {
+          everHeardNonZero = true;
+          if (this.deadAudioTimer !== null) {
+            clearTimeout(this.deadAudioTimer);
+            this.deadAudioTimer = null;
+          }
+        }
         this.callbacks.onLevel?.(Math.min(1, peak * 2.8));
 
-        const pcm = downsampleToInt16(input, this.audioCtx!.sampleRate, 16000);
+        const pcm = resampleToInt16(input, this.audioCtx.sampleRate, 16000);
         for (let i = 0; i < pcm.length; i++) pending.push(pcm[i]);
         while (pending.length >= CHUNK_SAMPLES) {
           const slice = Int16Array.from(pending.splice(0, CHUNK_SAMPLES));
@@ -755,9 +985,41 @@ export class LiveFluxDictation {
         }
       };
 
-      source.connect(processor);
-      processor.connect(silent);
-      silent.connect(this.audioCtx.destination);
+      // Prefer preloaded AudioWorklet (dedicated audio render thread; cleaner with AirPods/Bluetooth),
+      // falling back seamlessly to ScriptProcessorNode(4096) where AudioWorklet is unavailable.
+      let attachedWorklet = false;
+      if (workletReady && typeof AudioWorkletNode !== "undefined") {
+        try {
+          const worklet = new AudioWorkletNode(
+            this.audioCtx,
+            "engls-pcm-capture",
+          );
+          worklet.port.onmessage = (event) => {
+            if (event.data instanceof Float32Array) {
+              handleFloatChunk(event.data);
+            }
+          };
+          this.workletNode = worklet;
+          source.connect(worklet);
+          worklet.connect(silent);
+          silent.connect(this.audioCtx.destination);
+          attachedWorklet = true;
+        } catch {
+          attachedWorklet = false;
+        }
+      }
+
+      if (!attachedWorklet) {
+        // 4096 buffer size is safer than 2048 on iOS Safari with Bluetooth headsets.
+        const processor = this.audioCtx.createScriptProcessor(4096, 1, 1);
+        this.processorNode = processor;
+        processor.onaudioprocess = (event) => {
+          handleFloatChunk(event.inputBuffer.getChannelData(0));
+        };
+        source.connect(processor);
+        processor.connect(silent);
+        silent.connect(this.audioCtx.destination);
+      }
 
       this.startedAt = Date.now();
       this.setPhase("listening");
@@ -769,7 +1031,41 @@ export class LiveFluxDictation {
         );
       }, 250);
 
-      // Auto-stop if learner stays completely silent for 8s without saying anything.
+      // Watchdog 1 (2.5s): if AudioContext render thread completely stalled (0 frames fired on Bluetooth switch),
+      // immediately fall back to native MediaRecorder + Whisper.
+      this.stalledAudioTimer = setTimeout(() => {
+        if (
+          this.generation === gen &&
+          this.phase === "listening" &&
+          audioFramesReceived === 0 &&
+          !this.latestTranscript
+        ) {
+          this.teardown();
+          this.setPhase("idle");
+          this.callbacks.onFallback?.(
+            "Headphone AudioContext stalled; switching to native recorder.",
+          );
+        }
+      }, 2500);
+
+      // Watchdog 2 (5.0s): if AudioContext delivers literal all-zero samples for 5s straight
+      // (a known AirPods/Bluetooth WebAudio quirk), fall back automatically to native MediaRecorder + Whisper.
+      this.deadAudioTimer = setTimeout(() => {
+        if (
+          this.generation === gen &&
+          this.phase === "listening" &&
+          !everHeardNonZero &&
+          !this.latestTranscript
+        ) {
+          this.teardown();
+          this.setPhase("idle");
+          this.callbacks.onFallback?.(
+            "Headphone AudioContext received silence; switching to native recorder.",
+          );
+        }
+      }, 5000);
+
+      // Auto-stop if learner stays completely silent for 9s without saying anything.
       this.noSpeechTimer = setTimeout(() => {
         if (
           this.generation === gen &&
@@ -780,7 +1076,7 @@ export class LiveFluxDictation {
           this.setPhase("idle");
           this.callbacks.onError(micErrorMessage("no-speech"));
         }
-      }, 8000);
+      }, 9000);
 
       this.maxTimer = setTimeout(() => {
         if (this.generation === gen && this.phase === "listening") {
@@ -820,6 +1116,14 @@ export class LiveFluxDictation {
       }
 
       if (turnText) {
+        if (this.stalledAudioTimer !== null) {
+          clearTimeout(this.stalledAudioTimer);
+          this.stalledAudioTimer = null;
+        }
+        if (this.deadAudioTimer !== null) {
+          clearTimeout(this.deadAudioTimer);
+          this.deadAudioTimer = null;
+        }
         if (this.noSpeechTimer !== null) {
           clearTimeout(this.noSpeechTimer);
           this.noSpeechTimer = null;
@@ -910,6 +1214,7 @@ export type RecorderCallbacks = {
   onError: (message: string) => void;
   onLevel?: (level: number) => void;
   onElapsed?: (seconds: number) => void;
+  onMicLabel?: (label: string) => void;
 };
 
 export type TranscribeFn = (blob: Blob, mimeType: string) => Promise<string>;
@@ -972,6 +1277,7 @@ export class AudioDictationRecorder {
       this.maxTimer = null;
     }
     if (this.meterContext) {
+      this.meterContext.onstatechange = null;
       void this.meterContext.close().catch(() => {});
       this.meterContext = null;
     }
@@ -984,11 +1290,13 @@ export class AudioDictationRecorder {
         }
       });
       this.stream = null;
+      resetIOSAudioSessionAfterMic();
     }
     this.callbacks.onLevel?.(0);
+    this.callbacks.onMicLabel?.("");
   }
 
-  async start(): Promise<boolean> {
+  async start(deviceId?: string): Promise<boolean> {
     if (!supportsAudioRecording()) {
       this.callbacks.onError(
         "Audio recording is not supported in this browser. Tap the text box and use your keyboard 🎙 Dictation.",
@@ -1001,47 +1309,36 @@ export class AudioDictationRecorder {
     this.callbacks.onError("");
     this.callbacks.onElapsed?.(0);
     this.callbacks.onLevel?.(0);
+    this.callbacks.onMicLabel?.("");
     this.setPhase("starting");
 
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch (firstErr) {
-      const name = (firstErr as { name?: string })?.name || "";
-      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-        if (this.generation === gen) {
-          this.setPhase("idle");
-          this.callbacks.onError(micErrorMessage("not-allowed"));
-        }
-        return false;
+      stream = await requestMicStream(deviceId);
+    } catch (err) {
+      if (this.generation === gen) {
+        this.setPhase("idle");
+        const name = (err as { name?: string })?.name || "";
+        const code =
+          name === "NotAllowedError" || name === "PermissionDeniedError"
+            ? "not-allowed"
+            : "audio-capture";
+        this.callbacks.onError(micErrorMessage(code));
       }
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      } catch (err) {
-        if (this.generation === gen) {
-          this.setPhase("idle");
-          const code =
-            (err as { name?: string })?.name === "NotAllowedError"
-              ? "not-allowed"
-              : "audio-capture";
-          this.callbacks.onError(micErrorMessage(code));
-        }
-        return false;
-      }
+      return false;
     }
 
     if (this.generation !== gen) {
       stream.getTracks().forEach((track) => track.stop());
+      resetIOSAudioSessionAfterMic();
       return false;
     }
 
     this.stream = stream;
+    const primaryTrack = stream.getAudioTracks?.()[0];
+    if (primaryTrack?.label) {
+      this.callbacks.onMicLabel?.(primaryTrack.label);
+    }
     this.chunks = [];
     const chosenType = pickRecorderMimeType();
     let recorder: MediaRecorder;
@@ -1091,6 +1388,16 @@ export class AudioDictationRecorder {
       if (AudioCtx) {
         const ctx = new AudioCtx();
         this.meterContext = ctx;
+        ctx.onstatechange = () => {
+          if (this.generation !== gen || this.meterContext !== ctx) return;
+          if (
+            ctx.state === "suspended" ||
+            (ctx.state as string) === "interrupted"
+          ) {
+            void ctx.resume().catch(() => {});
+          }
+        };
+        void ctx.resume?.().catch(() => {});
         const source = ctx.createMediaStreamSource(stream);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
@@ -1098,6 +1405,7 @@ export class AudioDictationRecorder {
         const buffer = new Uint8Array(analyser.fftSize);
         let noiseFloor = 0.015;
         let noiseSamples = 0;
+        let maxRmsSeen = 0;
         let speechTicks = 0;
         let speechDetected = false;
         let lastSpeechAt = 0;
@@ -1114,6 +1422,7 @@ export class AudioDictationRecorder {
             if (abs > peak) peak = abs;
           }
           const rms = Math.sqrt(sumSq / buffer.length);
+          if (rms > maxRmsSeen) maxRmsSeen = rms;
           const now = Date.now();
           this.callbacks.onLevel?.(Math.min(1, peak * 2.8));
           this.callbacks.onElapsed?.(
@@ -1138,7 +1447,13 @@ export class AudioDictationRecorder {
             now - lastSpeechAt >= this.silenceAutoStopMs
           ) {
             void this.finish();
-          } else if (!speechDetected && now - this.startedAt >= 7500) {
+          } else if (
+            !speechDetected &&
+            maxRmsSeen > 0.0005 &&
+            now - this.startedAt >= 7500
+          ) {
+            // Only auto-cancel for no-speech if WebAudio AnalyserNode actually sees live mic noise floor;
+            // on Bluetooth headsets where WebAudio outputs zeros, native MediaRecorder still captures cleanly!
             this.cancel();
             this.callbacks.onError(micErrorMessage("no-speech"));
           }

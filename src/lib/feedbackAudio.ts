@@ -32,6 +32,17 @@ export function stopFeedbackVoice() {
   if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 }
 
+/**
+ * Releases any open playback AudioContext before starting microphone capture
+ * so Bluetooth headphones (AirPods/HFP) never stall on a conflicting 48kHz A2DP context.
+ */
+export function releaseFeedbackAudioContext() {
+  if (!context) return;
+  const current = context;
+  context = undefined;
+  void current.close().catch(() => {});
+}
+
 export function speakPraise() {
   if (!("speechSynthesis" in window)) return;
   stopFeedbackVoice();

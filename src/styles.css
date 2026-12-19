@@ -5194,6 +5194,26 @@ textarea {
   align-items: center;
   gap: 10px;
 }
+.shadow-mic-device-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.shadow-mic-device-row label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.shadow-mic-select {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 13px;
+}
 .shadow-mic-meter {
   display: inline-flex;
   align-items: center;
